@@ -55,4 +55,6 @@ For remote access, use the server's actual IP address and configured port. Restr
 
 A MySQL data directory belongs to its own instance and version. Use a fresh data directory when testing a different version independently. The X Plugin is disabled in generated configs so instances use only the configured classic TCP port.
 
+For the verified file-and-position replica configuration and recovery steps, see [MariaDB to MySQL row replication](../README.md#mariadb-to-mysql-row-replication).
+
 [Oracle MySQL generic binary installation](https://dev.mysql.com/doc/refman/8.0/en/binary-installation.html) · [Initializing MySQL](https://dev.mysql.com/doc/refman/8.0/en/data-directory-initialization.html) · [MySQL Community archives](https://downloads.mysql.com/archives/community/)
