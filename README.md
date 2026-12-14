@@ -1,5 +1,7 @@
 # Repository-local MariaDB on Oracle Linux 9
 
+For MySQL Community 8.0, see the separate [MySQL 8.0 setup](mysql80/README.md).
+
 These scripts use the MariaDB Community Server Linux **x86_64** binary tarballs. Install the prerequisites once on Oracle Linux 9, then run the numbered scripts as the same regular Linux account.
 
 ```bash
