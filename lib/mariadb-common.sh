@@ -30,6 +30,15 @@ valid_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
+valid_ipv4() {
+    local a b c d octet
+    [[ $1 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r a b c d <<< "$1"
+    for octet in "$a" "$b" "$c" "$d"; do
+        (( octet <= 255 )) || return 1
+    done
+}
+
 require_local_dir() {
     [[ ! -L $1 ]] || die "Expected a directory inside the workspace: $1"
     mkdir -p -- "$1"

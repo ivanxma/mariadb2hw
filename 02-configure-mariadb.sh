@@ -38,6 +38,9 @@ DATADIR="$DATA_DIR/$data_name"
 read -r -p 'TCP port [3306]: ' PORT || die "No port selection supplied."
 PORT=${PORT:-3306}
 valid_port "$PORT" || die "Enter a port from 1 to 65535."
+read -r -p 'Bind IPv4 address [0.0.0.0]: ' bind_address || die "No bind address supplied."
+bind_address=${bind_address:-0.0.0.0}
+valid_ipv4 "$bind_address" || die "Enter an IPv4 address, such as 0.0.0.0 or 127.0.0.1."
 read -r -p 'Enable binary logging? [y/N]: ' enable_binlog || die "No binary logging selection supplied."
 case $enable_binlog in
     y|Y|yes|YES) binlog="log_bin=\"$DATADIR/mariadb-bin\"" ;;
@@ -72,7 +75,7 @@ datadir="$DATADIR"
 socket="$SOCKET"
 pid-file="$PID_FILE"
 log_error="$ERROR_LOG"
-bind-address=127.0.0.1
+bind-address=$bind_address
 port=$PORT
 server-id=$PORT
 $binlog
