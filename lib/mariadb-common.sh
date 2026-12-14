@@ -35,6 +35,18 @@ require_local_dir() {
     mkdir -p -- "$1"
 }
 
+runtime_executable() {
+    local basedir=$1 executable
+    shift
+    for executable in "$@"; do
+        if [[ -f $basedir/$executable && -x $basedir/$executable ]]; then
+            printf '%s\n' "$basedir/$executable"
+            return 0
+        fi
+    done
+    return 1
+}
+
 choose() {
     local label=$1 index=1 choice item
     shift
@@ -75,6 +87,12 @@ select_instance() {
     local config names=()
     if [[ -n ${1:-} ]]; then
         NAME=$1
+        case $NAME in
+            "$ETC_DIR/"*.cnf) NAME=${NAME#"$ETC_DIR/"} ;;
+            etc/*.cnf) NAME=${NAME#etc/} ;;
+            ./etc/*.cnf) NAME=${NAME#./etc/} ;;
+        esac
+        NAME=${NAME%.cnf}
     else
         for config in "$ETC_DIR"/*.cnf; do
             names+=("$(basename -- "$config" .cnf)")
@@ -108,14 +126,40 @@ load_instance() {
     DATADIR=$(server_option "$CNF" datadir) || die "Missing datadir in $CNF."
     PORT=$(server_option "$CNF" port) || die "Missing port in $CNF."
     ERROR_LOG=$(server_option "$CNF" 'log[-_]error') || die "Missing log_error in $CNF."
-    [[ ${BASEDIR%/*} == "$INSTALL_DIR" && ! -L $BASEDIR && -x $BASEDIR/bin/mariadbd ]] ||
+    [[ ${BASEDIR%/*} == "$INSTALL_DIR" && ! -L $BASEDIR ]] ||
         die "The basedir must point to an installed MariaDB version under $INSTALL_DIR."
+    SERVER=$(runtime_executable "$BASEDIR" bin/mariadbd bin/mysqld) ||
+        die "MariaDB server executable not found under $BASEDIR/bin."
     [[ ${DATADIR%/*} == "$DATA_DIR" && ! -L $DATADIR ]] && valid_name "${DATADIR##*/}" ||
         die "Choose a data directory directly under $DATA_DIR."
     [[ ${ERROR_LOG%/*} == "$LOG_DIR" && ! -L $ERROR_LOG && ${ERROR_LOG##*/} == *.err ]] &&
         valid_name "$(basename -- "$ERROR_LOG" .err)" || die "Choose an error log under $LOG_DIR."
     valid_port "$PORT" || die "Invalid port in $CNF."
 }
+
+# Run under the instance lock and publish only a successfully bootstrapped directory.
+initialize_datadir() (
+    local bootstrap staging
+    require_local_dir "$DATA_DIR"
+    [[ ! -f $DATADIR/mysql/global_priv.frm ]] || return 0
+    [[ ! -e $DATADIR || -d $DATADIR ]] || die "Expected a data directory: $DATADIR"
+    if [[ -d $DATADIR && -n $(find "$DATADIR" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        die "Data directory is nonempty and has no MariaDB system tables: $DATADIR"
+    fi
+    bootstrap=$(runtime_executable "$BASEDIR" scripts/mariadb-install-db scripts/mysql_install_db) ||
+        die "Database initialization script missing from $BASEDIR/scripts."
+    staging=$(mktemp -d "$DATA_DIR/.bootstrap.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf 'Initializing %s\n' "$DATADIR"
+    "$bootstrap" --no-defaults --basedir="$BASEDIR" \
+        --datadir="$staging" --auth-root-authentication-method=socket \
+        --auth-root-socket-user="$(id -un)" --skip-test-db --skip-name-resolve ||
+        die "Initialization failed for $NAME."
+    [[ -f $staging/mysql/global_priv.frm ]] || die "MariaDB system tables were not created."
+    mv -T -- "$staging" "$DATADIR"
+)
 
 # A reused PID must never let a stale launch file target a different process.
 instance_pid() {
@@ -124,7 +168,8 @@ instance_pid() {
         [[ -f $state_file ]] && read -r pid 2>/dev/null < "$state_file" || continue
         [[ $pid =~ ^[1-9][0-9]*$ && -O /proc/$pid/cmdline ]] || continue
         cmdline=$(tr '\000' '\n' 2>/dev/null < "/proc/$pid/cmdline") || continue
-        [[ $cmdline == "$INSTALL_DIR/"*/bin/mariadbd$'\n'"--defaults-file=$CNF" ]] || continue
+        [[ $cmdline == "$INSTALL_DIR/"*/bin/mariadbd$'\n'"--defaults-file=$CNF" ||
+           $cmdline == "$INSTALL_DIR/"*/bin/mysqld$'\n'"--defaults-file=$CNF" ]] || continue
         printf '%s\n' "$pid"
         return 0
     done

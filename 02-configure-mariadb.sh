@@ -14,7 +14,7 @@ esac
 
 installed=()
 for dir in "$INSTALL_DIR"/mariadb-*; do
-    if [[ -x $dir/bin/mariadbd && ! -L $dir ]]; then
+    if [[ ! -L $dir ]] && runtime_executable "$dir" bin/mariadbd bin/mysqld >/dev/null; then
         installed+=("${dir##*/}")
     fi
 done
@@ -80,4 +80,5 @@ CONFIG
 
 # Publish the complete file atomically, with no overwrite.
 ln -- "$draft" "$CNF"
-printf 'Created %s\nStart with: %q %q\n' "$CNF" "$ROOT/03-start-mariadb.sh" "$NAME"
+printf 'Created %s\nInitialize with: %q %q\nStart with: %q %q\n' \
+    "$CNF" "$ROOT/03-init-mariadb.sh" "$CNF" "$ROOT/04-start-mariadb.sh" "$CNF"

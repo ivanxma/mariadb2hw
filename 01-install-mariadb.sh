@@ -33,7 +33,7 @@ require_local_dir "$INSTALL_DIR"
 destination="$INSTALL_DIR/mariadb-$version"
 exec 9>"$INSTALL_DIR/.install.lock"
 flock -x 9
-if [[ -x $destination/bin/mariadbd && ! -L $destination ]]; then
+if [[ ! -L $destination ]] && runtime_executable "$destination" bin/mariadbd bin/mysqld >/dev/null; then
     printf 'MariaDB %s is already installed at %s\n' "$version" "$destination"
     exit 0
 fi
@@ -52,7 +52,8 @@ download() {
 
 download --output "$workdir/sha256sums.txt" "$base_url/sha256sums.txt" ||
     die "No verified x86_64 tarball found in the MariaDB archive for $version."
-checksum=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive { print $1; exit }' \
+checksum=$(awk -v archive="$archive" '{ file = $2; sub(/^\*/, "", file); sub(/^\.\//, "", file) }
+    file == archive { print $1; exit }' \
     "$workdir/sha256sums.txt")
 [[ $checksum =~ ^[[:xdigit:]]{64}$ ]] || die "No SHA-256 checksum published for $archive."
 printf 'Downloading MariaDB %s\n' "$version"
@@ -64,17 +65,20 @@ download --output "$workdir/$archive" "$base_url/$archive"
 mkdir -- "$workdir/unpacked"
 tar --extract --gzip --file "$workdir/$archive" --directory "$workdir/unpacked" \
     --strip-components=1 --no-same-owner --no-same-permissions
-for executable in bin/mariadbd bin/mariadb bin/mariadb-admin scripts/mariadb-install-db; do
-    [[ -x $workdir/unpacked/$executable ]] || die "Archive is missing $executable."
-done
-for executable in mariadbd mariadb mariadb-admin; do
-    libraries=$(ldd "$workdir/unpacked/bin/$executable") || die "Could not check $executable dependencies."
+staged="$workdir/unpacked"
+server=$(runtime_executable "$staged" bin/mariadbd bin/mysqld) || die "Archive is missing the server."
+client=$(runtime_executable "$staged" bin/mariadb bin/mysql) || die "Archive is missing the client."
+admin=$(runtime_executable "$staged" bin/mariadb-admin bin/mysqladmin) || die "Archive is missing the admin client."
+runtime_executable "$staged" scripts/mariadb-install-db scripts/mysql_install_db >/dev/null ||
+    die "Archive is missing the database initialization script."
+for executable in "$server" "$client" "$admin"; do
+    libraries=$(ldd "$executable") || die "Could not check ${executable##*/} dependencies."
     if [[ $libraries == *'not found'* ]]; then
         printf '%s\n' "$libraries" >&2
         die "Install the missing Oracle Linux libraries, then retry. See README.md."
     fi
-    "$workdir/unpacked/bin/$executable" --no-defaults --version >/dev/null ||
-        die "Could not execute $executable on this host."
+    "$executable" --no-defaults --version >/dev/null ||
+        die "Could not execute ${executable##*/} on this host."
 done
 mv -T -- "$workdir/unpacked" "$destination"
 printf 'Installed MariaDB %s at %s\n' "$version" "$destination"
