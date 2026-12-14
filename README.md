@@ -149,27 +149,79 @@ Both `Replica_IO_Running` and `Replica_SQL_Running` should report `Yes`. Check t
 
 During the repair on 14 December 2026, MySQL stopped at `mariadb-bin.000002:1601` with error `13121` while reading a relay log containing MariaDB's `Annotate_rows` event. The pending insert for employee `199992` was verified against the source and applied before the channel resumed at `mariadb-bin.000002:1910`. Error `1782` during the subsequent test identified MySQL's strict GTID mode as a second blocker. After the compatibility settings were applied, an insert, update, and delete all replicated on a fresh connection. The later inserts for employees `199993` and `199994` also matched on both servers. At the last check, replication had zero lag and errors, with both servers at `mariadb-bin.000002:4210`.
 
+## HeatWave 8.4.13 inbound replication
+
+MariaDB 10.4.13 remains the write source. MySQL Community 8.0.46 on the same Compute instance receives the MariaDB changes and writes them to its own binlog. HeatWave reads that MySQL binlog through its managed inbound channel, `replication_channel`. Oracle lists MySQL on Compute as a supported inbound source for HeatWave. [Supported inbound replication scenarios](https://docs.oracle.com/en-us/iaas/mysql-database/doc/supported-inbound-replication-scenarios.html)
+
+| Role | Endpoint in this deployment | Upstream |
+| --- | --- | --- |
+| MariaDB 10.4.13 write source | `127.0.0.1:4316` from the relay | Application writes |
+| MySQL 8.0.46 relay on Compute | `10.21.149.243:3307` from HeatWave | MariaDB binlog by file and position |
+| Standalone HeatWave 8.4.13 | `10.21.149.28:3306` | MySQL relay binlog by file and position |
+
+### Why the direct MariaDB channel stopped
+
+The direct channel reached MariaDB and read through `mariadb-bin.000002:4606`. The receiver stayed running, but the SQL applier stopped at `mariadb-bin.000002:4408`. OCI reported `NEEDS_ATTENTION` and the applier reported error `1782`.
+
+```text
+@@SESSION.GTID_NEXT cannot be set to ANONYMOUS when @@GLOBAL.GTID_MODE = ON
+```
+
+HeatWave already had `GTID_MODE=ON`, and the channel already used `ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS=LOCAL`. The failing MariaDB row transaction lacked the explicit MySQL `Anonymous_GTID` event that the applier uses to assign a GTID. The transaction also contained no `Annotate_rows` event. Disabling `binlog_annotate_row_events` addressed the earlier `13121` error on the MariaDB-to-MySQL hop. Error `1782` persisted on the direct HeatWave channel with annotations disabled. MySQL documents a similar `1782` failure with older MySQL binlogs that lack the anonymous transaction marker. [MySQL bug #102756](https://bugs.mysql.com/bug.php?id=102756)
+
+### Relay and channel settings
+
+Keep the [MariaDB-to-MySQL settings above](#mariadb-to-mysql-row-replication). The MySQL relay uses `gtid_mode=ON_PERMISSIVE` to accept the incoming anonymous transactions, `binlog_format=ROW`, and `log_replica_updates=ON` to publish those transactions to its own binlog. The relay emitted MySQL `Anonymous_GTID` events for the affected row transactions. HeatWave could then assign GTIDs while retaining `GTID_MODE=ON`. [MySQL GTID modes](https://dev.mysql.com/doc/refman/8.0/en/replication-mode-change-online-concepts.html) · [Oracle source configuration](https://docs.oracle.com/en-us/iaas/mysql-database/doc/source-configuration.html)
+
+On the existing OCI channel, set the source to the relay's private endpoint and set TLS mode to `REQUIRED`. The relay uses a dedicated account, `heatwave_repl`, scoped to the HeatWave private IP with `REPLICATION SLAVE` and `REPLICATION CLIENT`. The Compute host firewall allows this endpoint to reach TCP `3307`. Use a verified **MySQL relay** binlog file and offset and select **Same UUID as target DB system** (`ASSIGN_TARGET_UUID`). Oracle offers this file-and-position option for standalone DB systems. [Creating a replication channel](https://docs.oracle.com/en-us/iaas/mysql-database/doc/creating-replication-channel.html)
+
+Run the OCI CLI on a Compute instance whose principal has IAM permission to read and update the channel. The repair used `oci mysql channel update-from-mysql` with `--auth instance_principal` to disable the channel, repoint it, and re-enable it. Check the managed channel state from that instance. [OCI instance principals](https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/callingservicesfrominstances.htm) · [OCI channel update command](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/mysql/channel/update-from-mysql.html)
+
+```bash
+oci mysql channel get --auth instance_principal --region uk-london-1 \
+  --channel-id "$HEATWAVE_CHANNEL_OCID" \
+  --query 'data.{state:"lifecycle-state",source:source.hostname,port:source.port}'
+```
+
+### Cutover and verification
+
+On 14 December 2026, the comparison found six missing rows in `employees.employees`. After disabling the direct channel, the repair backfilled `199991` and `199992` and started the relay-backed channel at `mysql-bin.000005:3245`. HeatWave replayed `199993` through `199996` and caught up at `mysql-bin.000005:4569`. All six rows matched the relay. For a future cutover, compare the target with the relay and use a retained transaction boundary that matches the reconciled data. The offsets above record this repair.
+
+Run `SHOW REPLICA STATUS\G` on the relay and the following on HeatWave.
+
+```sql
+SHOW REPLICA STATUS FOR CHANNEL 'replication_channel'\G
+```
+
+The repair finished with the OCI channel `ACTIVE`. Both hops reported running receiver and applier threads, zero I/O and SQL errors, and zero seconds of replication lag. On HeatWave, `Source_Host` and `Source_Port` identified the MySQL relay, and the executed file and position matched the relay binlog.
+
+A new insert on MariaDB after the cutover confirmed both hops. Employee `199997` matched on MariaDB, the MySQL relay, and HeatWave. The relay reached MariaDB offset `4804`, and HeatWave reached `mysql-bin.000005:4900`. Both hops still reported zero errors and zero seconds of lag.
+
 ## Incremental binlog SQL for MySQL
 
-This is a separate export workflow for statement-based logs. Use the row-replication configuration above for the verified native channel.
+This workflow sends statement-based MariaDB changes directly to MySQL or HeatWave using the repository's MySQL client. The MySQL relay server can be offline. The live MariaDB instance in this guide uses `binlog_format=ROW`, so this workflow cannot replay changes already recorded in its row-based binlog. Changing the source format affects future events only. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
 
-Enable binary logging on the MariaDB instance and set `binlog_format=STATEMENT` under `[mysqld]` in the selected `etc/*.cnf`. For an existing instance, restart it and choose the first coordinate you intend to copy from `SHOW MASTER STATUS` or a coordinate recorded with your initial backup. The target needs compatible schemas and the data state corresponding to that coordinate. Choose a transaction boundary for the initial position.
+For a planned switch, pause application writes and let the native channel catch up before disabling it. If it is already behind, reconcile the target to a consistent source snapshot before starting the statement stream. Enable binary logging and set `binlog_format=STATEMENT` under `[mysqld]` in the chosen `etc/*.cnf`, then restart the source so every writer picks up the setting. Record the MariaDB file and position that matches the target data before resuming writes. Use a transaction boundary from `SHOW MASTER STATUS` or from the consistent snapshot used to seed the target.
 
 ```bash
 ./08-dump-binlog.sh etc/demo.cnf mariadb-bin.000001:4
 ./08-dump-binlog.sh etc/demo.cnf
 ```
 
-The first run takes a file and byte position. Subsequent runs start from the saved position and follow rotations across retained files. Each completed batch has `dump.sql` and a `checkpoint` containing the next `FILE:POSITION`, both published together under `logs/binlog/<name>/mysql/batch-*/`. A failed dump leaves the previous checkpoint in place.
+The first run takes a file and byte position. Subsequent runs start from the saved position and follow rotations across retained files. Each completed batch has `dump.sql` and a `checkpoint` containing the next `FILE:POSITION`, both published together under `logs/binlog/<name>/mysql/batch-*/`. A failed dump leaves the previous checkpoint in place. A run with no new events creates no batch.
 
-Apply completed SQL batches to MySQL in batch-number order. For example, with a MySQL target on port `3307` and the MySQL client installed by `mysql80/`:
+Apply completed batches in number order using an account with the privileges required by the SQL in the dump. This example connects directly to the HeatWave endpoint over TLS using the MySQL client installed by `mysql80/`.
 
 ```bash
-./mysql80/repo/mysql-8.0.46/bin/mysql --no-defaults --protocol=tcp \
-  -h 127.0.0.1 -P 3307 -u myroot -p \
+./mysql80/repo/mysql-8.0.46/bin/mysql --no-defaults --binary-mode --skip-reconnect \
+  --protocol=tcp -h 10.21.149.28 -P 3306 -u admin -p --ssl-mode=REQUIRED \
   < logs/binlog/demo/mysql/batch-000000001/dump.sql
 ```
 
-The checkpoint records export progress. If an import fails, keep the dump and resolve the MySQL error before applying later batches. MySQL mode rejects row events and binary log entries that require `LOAD DATA` side files. Source SQL, collations, and schema definitions still need to work on the target MySQL server. `--native` keeps MariaDB's original replay format and stores a separate checkpoint under `logs/binlog/<name>/native/`.
+Record the last successfully imported batch separately from the export checkpoint. If the client fails or disconnects, reconcile the target against that batch before retrying. Earlier transactions in the same batch may already have committed. Before resuming native replication later, reconcile the relay and HeatWave and set the channel to the relay position that matches HeatWave's data to avoid applying the same changes twice.
+
+The SQL replay workflow requires compatible statements, schemas, and collations. Use it for persistent tables and avoid workloads that depend on temporary tables or session state across batches. MySQL export rejects row events and binlog entries that require `LOAD DATA` side files. `--native` keeps MariaDB's replay format for a MariaDB target and stores a separate checkpoint under `logs/binlog/<name>/native/`.
+
+The revised export was verified from MariaDB 10.4.13 into a scratch MySQL 8.0.46 instance and an isolated schema on HeatWave 8.4.13. Two batches reproduced inserts, an update, and a delete across a binlog rotation. A repeat export with no new events left the checkpoint unchanged. A separate row-event test rejected the batch and preserved the prior checkpoint.
 
 [MariaDB binary tarball installation](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/binary-packages/installing-mariadb-binary-tarballs)

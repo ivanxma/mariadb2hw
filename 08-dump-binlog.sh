@@ -4,6 +4,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
 usage() {
     printf 'Usage: %s [--native] [INSTANCE] [FILE:POSITION]\n' "$0"
     printf 'Pass FILE:POSITION on the first run, then omit it to resume the saved position.\n'
+    printf 'MySQL SQL export requires statement events. Use --native for MariaDB binlog replay.\n'
 }
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     usage
@@ -134,7 +135,7 @@ if [[ $start == "$stop" ]]; then
     : > "$staging/dump.sql"
 elif [[ $mode == mysql ]]; then
     python3 "$ROOT/lib/binlog-to-mysql.py" --check "$start_pos" "$stop_pos" "${files[@]}" ||
-        die "This range cannot be exported as MySQL statement SQL. Checkpoint unchanged."
+        die "This range cannot be exported as MySQL statement SQL. Checkpoint unchanged. Changing the source binlog format only affects future events."
     "${reader[@]}" --base64-output=never "${files[@]}" |
         python3 "$ROOT/lib/binlog-to-mysql.py" "$staging" > "$staging/dump.sql" ||
         die "Could not produce MySQL SQL from this range. Use statement events. Checkpoint unchanged."

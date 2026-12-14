@@ -27,6 +27,12 @@ SERVER_METADATA = re.compile(
     rb"=[0-9'\-]+\s*\*/",
     re.IGNORECASE,
 )
+# A statement-only import uses an ordinary client connection. These replay
+# controls require replication-specific privileges on MySQL.
+REPLAY_CONTROL = re.compile(
+    rb"(?:/\*!50530 SET @@SESSION\.PSEUDO_SLAVE_MODE=[01]\*/|"
+    rb"SET @@session\.pseudo_thread_id=[0-9]+)", re.IGNORECASE,
+)
 SQL_MODE = re.compile(rb"SET @@session\.sql_mode=([0-9]+)", re.IGNORECASE)
 FLAG_NAMES = (
     rb"foreign_key_checks|sql_auto_is_null|unique_checks|autocommit|"
@@ -135,7 +141,7 @@ class SqlBoundary:
                 return b""
             if text.endswith(self.delimiter):
                 stmt = text[:-len(self.delimiter)].rstrip()
-                if SERVER_METADATA.fullmatch(stmt):
+                if SERVER_METADATA.fullmatch(stmt) or REPLAY_CONTROL.fullmatch(stmt):
                     return b""
                 if match := SQL_MODE.fullmatch(stmt):
                     mode = int(match.group(1))

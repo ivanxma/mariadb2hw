@@ -57,4 +57,6 @@ A MySQL data directory belongs to its own instance and version. Use a fresh data
 
 For the verified file-and-position replica configuration and recovery steps, see [MariaDB to MySQL row replication](../README.md#mariadb-to-mysql-row-replication).
 
+For the relay settings and the direct MariaDB channel failure, see [HeatWave 8.4.13 inbound replication](../README.md#heatwave-8413-inbound-replication).
+
 [Oracle MySQL generic binary installation](https://dev.mysql.com/doc/refman/8.0/en/binary-installation.html) · [Initializing MySQL](https://dev.mysql.com/doc/refman/8.0/en/data-directory-initialization.html) · [MySQL Community archives](https://downloads.mysql.com/archives/community/)
