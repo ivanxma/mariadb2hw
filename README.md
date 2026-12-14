@@ -8,7 +8,7 @@ sudo dnf install -y curl python3 tar gzip util-linux gnutls libaio libxcrypt-com
 
 | Script | What it does |
 | --- | --- |
-| `./01-install-mariadb.sh --list` | Lists Linux x86_64 tarballs from the live MariaDB catalog for stable release series. |
+| `./01-install-mariadb.sh --list` | Lists Linux x86_64 tarballs from the live MariaDB catalog for stable release series, plus archived 10.4.13. |
 | `./01-install-mariadb.sh` | Shows the numbered version menu, verifies the download against MariaDB's published SHA-256 checksum, and installs to `repo/mariadb-<version>/`. You can also pass an exact archive version, for example `./01-install-mariadb.sh 11.4.14`. |
 | `./02-configure-mariadb.sh` | Asks for an instance name, installed version, data subdirectory, TCP port, and whether to enable the binary log. It writes the instance's option file to `etc/<name>.cnf` and refuses duplicate names, data directories, or ports. |
 | `./03-init-mariadb.sh [name]` | Initializes the database files using the selected configuration's `basedir` and `datadir`. Omit the name for a numbered configuration menu. |
@@ -32,7 +32,7 @@ Each instance uses `127.0.0.1` for TCP, a Unix socket in `run/`, and an error lo
 
 To run a second version, install it and create a new config with its own name, port, and data directory. An existing data directory must be compatible with the selected MariaDB version. Use a checkout path without spaces and keep it in the same location because the generated options use absolute paths.
 
-For a MariaDB 10.4.13 test instance, run `./01-install-mariadb.sh 10.4.13` to download that exact version from the archive. The version menu lists current release series. When configuring 10.4.13, choose a fresh data directory. If the older tarball needs a library missing on Oracle Linux 9, the installer prints the missing library name before it publishes the installation.
+For a MariaDB 10.4.13 test instance, select `10.4.13 (archived)` at the end of the version menu or run `./01-install-mariadb.sh 10.4.13` directly. When configuring 10.4.13, choose a fresh data directory. If the older tarball needs a library missing on Oracle Linux 9, the installer prints the missing library name before it publishes the installation.
 
 The Git ignore rules cover `repo/`, `etc/`, `data/`, `logs/`, and `run/`.
 

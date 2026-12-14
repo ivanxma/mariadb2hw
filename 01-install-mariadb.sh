@@ -10,19 +10,23 @@ esac
 (( $# <= 1 )) || die "Usage: $0 [--list | VERSION]"
 
 if [[ $# == 0 || $1 == --list ]]; then
+    archived_version=10.4.13
     command -v python3 >/dev/null || die "Install python3 to list releases."
     catalog=$(python3 "$ROOT/lib/mariadb-releases.py") ||
         die "Supply an exact archive version to install without the live menu."
-    if [[ ${1:-} == --list ]]; then
-        printf '%s\n' "$catalog"
-        exit 0
-    fi
     versions=()
     while IFS= read -r version; do
+        [[ $version != "$archived_version" ]] || continue
         versions+=("$version")
     done <<< "$catalog"
+    if [[ ${1:-} == --list ]]; then
+        printf '%s\n' "${versions[@]}" "$archived_version"
+        exit 0
+    fi
+    versions+=("$archived_version (archived)")
     printf 'Available MariaDB Community Server releases for Linux x86_64\n' >&2
     version=$(choose "Select a version" "${versions[@]}")
+    version=${version%% *}
 else
     version=$1
 fi
