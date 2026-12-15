@@ -159,15 +159,7 @@ MariaDB 10.4.13 remains the write source. MySQL Community 8.0.46 on the same Com
 | MySQL 8.0.46 relay on Compute | `10.21.149.243:3307` from HeatWave | MariaDB binlog by file and position |
 | Standalone HeatWave 8.4.13 | `10.21.149.28:3306` | MySQL relay binlog by file and position |
 
-### Why the direct MariaDB channel stopped
-
-The direct channel reached MariaDB and read through `mariadb-bin.000002:4606`. The receiver stayed running, but the SQL applier stopped at `mariadb-bin.000002:4408`. OCI reported `NEEDS_ATTENTION` and the applier reported error `1782`.
-
-```text
-@@SESSION.GTID_NEXT cannot be set to ANONYMOUS when @@GLOBAL.GTID_MODE = ON
-```
-
-HeatWave already had `GTID_MODE=ON`, and the channel already used `ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS=LOCAL`. The failing MariaDB row transaction lacked the explicit MySQL `Anonymous_GTID` event that the applier uses to assign a GTID. The transaction also contained no `Annotate_rows` event. Disabling `binlog_annotate_row_events` addressed the earlier `13121` error on the MariaDB-to-MySQL hop. Error `1782` persisted on the direct HeatWave channel with annotations disabled. MySQL documents a similar `1782` failure with older MySQL binlogs that lack the anonymous transaction marker. [MySQL bug #102756](https://bugs.mysql.com/bug.php?id=102756)
+The direct MariaDB 10.4.13 channel stopped with HeatWave SQL applier error `1782`. See the [direct replication blocker and observed channel status](docs/limitations.md#direct-replication-from-mariadb-10413-to-heatwave-8413).
 
 ### Relay and channel settings
 
@@ -201,6 +193,8 @@ A new insert on MariaDB after the cutover confirmed both hops. Employee `199997`
 
 Both export modes load directly into MySQL or HeatWave using the client installed under `mysql80/repo/`. The MySQL relay server can be offline. Use `--row` for the `employees.employees` row workflow below. The default mode reads statement-based events. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
 
+See [export limitations](docs/limitations.md#incremental-binlog-export-and-load) for `MIXED` logs, supported column types, and partition DDL.
+
 ### Row-based export and load for `employees.employees`
 
 Keep the MariaDB 10.4 source configured with `binlog_format=ROW`, `binlog_row_image=FULL`, and `binlog_checksum=CRC32`. The row mode decodes the repository's original `employees.employees` table, including its signed integer primary key, dates, `utf8mb4` names, and `gender` enum. It supports committed inserts, updates, and deletes on that table and follows retained binlog rotations. It stops before publishing a batch containing DDL, statement events, changes to another table, or unsupported row metadata. Use the statement workflow or native replication when you need to copy a wider workload.
@@ -222,6 +216,8 @@ Start from a transaction boundary where the target already matches MariaDB. For 
 Load batches in order with `09-load-row-binlog.sh`. It checks update and delete before-images, applies the complete batch as one target transaction, and commits its HeatWave checkpoint in that same transaction. Retrying the most recently applied batch verifies its digest and returns without reapplying it. If a row differs or a batch fails, inspect and reconcile the target before retrying the same batch. Inspect the applied position with `SELECT * FROM mariadb_binlog_progress.employee_row_streams;`.
 
 Verified with MariaDB 10.4.13 and an isolated schema on HeatWave 8.4.13. The test covered binlog rotation, multibyte and binary-safe values, a primary-key update, a delete, duplicate and out-of-order loads, and rollback on a mismatched target row.
+
+See [supported data types](docs/limitations.md#row-mode-and-supported-objects) and [tested partition operations](docs/limitations.md#partition-maintenance) for MariaDB 10.4.13 as the source.
 
 ### Statement-based export and load
 
