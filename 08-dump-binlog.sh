@@ -2,17 +2,18 @@
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
 
 usage() {
-    printf 'Usage: %s [--native] [INSTANCE] [FILE:POSITION]\n' "$0"
+    printf 'Usage: %s [--native|--row] [INSTANCE] [FILE:POSITION]\n' "$0"
     printf 'Pass FILE:POSITION on the first run, then omit it to resume the saved position.\n'
     printf 'MySQL SQL export requires statement events. Use --native for MariaDB binlog replay.\n'
+    printf 'Use --row to export employees.employees row events for ./09-load-row-binlog.sh.\n'
 }
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     usage
     exit 0
 fi
 mode=mysql
-if [[ ${1:-} == --native ]]; then
-    mode=native
+if [[ ${1:-} == --native || ${1:-} == --row ]]; then
+    mode=${1#--}
     shift
 fi
 (( $# <= 2 )) || die "$(usage)"
@@ -42,6 +43,8 @@ batches=("$output_dir"/batch-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
 sequence=1
 saved_identity=
 if (( ${#batches[@]} )); then
+    [[ $mode != row || -z $explicit_position ]] ||
+        die 'Row export already has a checkpoint. Omit FILE:POSITION to resume.'
     latest=${batches[${#batches[@]}-1]}
     sequence=$((10#${latest##*-} + 1))
     if [[ -z $explicit_position ]]; then
@@ -131,7 +134,18 @@ mkdir -- "$staging/load"
 reader=("$binlog_tool" --no-defaults --verify-binlog-checksum "--local-load=$staging/load"
     "--start-position=$start_pos" "--stop-position=$stop_pos")
 
-if [[ $start == "$stop" ]]; then
+if [[ $mode == row ]]; then
+    source "$ROOT/lib/employee-row-schema.sh"
+    schema_ok=$("${client[@]}" --execute "$(employee_schema_query employees)")
+    [[ $schema_ok == 1 ]] || die 'The row exporter requires the original employees.employees InnoDB schema.'
+    if [[ $start != "$stop" ]]; then
+        python3 "$ROOT/lib/employee-row-binlog.py" "$start_pos" "$stop_pos" "${files[@]}" > "$staging/dump.sql" ||
+            die 'Row export failed. Checkpoint unchanged.'
+    else
+        : > "$staging/dump.sql"
+    fi
+    printf '%s\n' "$start" > "$staging/start"
+elif [[ $start == "$stop" ]]; then
     : > "$staging/dump.sql"
 elif [[ $mode == mysql ]]; then
     python3 "$ROOT/lib/binlog-to-mysql.py" --check "$start_pos" "$stop_pos" "${files[@]}" ||

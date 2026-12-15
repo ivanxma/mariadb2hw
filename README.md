@@ -199,7 +199,33 @@ A new insert on MariaDB after the cutover confirmed both hops. Employee `199997`
 
 ## Incremental binlog SQL for MySQL
 
-This workflow sends statement-based MariaDB changes directly to MySQL or HeatWave using the repository's MySQL client. The MySQL relay server can be offline. The live MariaDB instance in this guide uses `binlog_format=ROW`, so this workflow cannot replay changes already recorded in its row-based binlog. Changing the source format affects future events only. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
+Both export modes load directly into MySQL or HeatWave using the client installed under `mysql80/repo/`. The MySQL relay server can be offline. Use `--row` for the `employees.employees` row workflow below. The default mode reads statement-based events. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
+
+### Row-based export and load for `employees.employees`
+
+Keep the MariaDB 10.4 source configured with `binlog_format=ROW`, `binlog_row_image=FULL`, and `binlog_checksum=CRC32`. The row mode decodes the repository's original `employees.employees` table, including its signed integer primary key, dates, `utf8mb4` names, and `gender` enum. It supports committed inserts, updates, and deletes on that table and follows retained binlog rotations. It stops before publishing a batch containing DDL, statement events, changes to another table, or unsupported row metadata. Use the statement workflow or native replication when you need to copy a wider workload.
+
+Start from a transaction boundary where the target already matches MariaDB. For a planned cutover, pause writes, confirm the managed channel has caught up, disable it, and record `SHOW MASTER STATUS` on MariaDB before resuming writes. If the relay is already offline, use the MariaDB position that corresponds to the verified target data or reconcile from a consistent snapshot. Keep the source and target foreign-key behavior aligned and avoid concurrent schema changes or writes to the target table during replay. The target table must use the sample's InnoDB definition and have no triggers.
+
+```bash
+# Replace FILE:POSITION with the reconciled MariaDB coordinate.
+./08-dump-binlog.sh --row my10_4_13 FILE:POSITION
+./09-load-row-binlog.sh my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
+
+# Export from the saved row checkpoint, then load the next published batch.
+./08-dump-binlog.sh --row my10_4_13
+./09-load-row-binlog.sh my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
+```
+
+`--row` publishes under `logs/binlog/<instance>/row/`, with its own export checkpoint. The loader prompts for the target password and requires TLS. It uses `employees` as the target schema by default. Pass a final schema argument to load into another schema with the same table definition. Use an account that can inspect the table and its triggers, apply row DML, and create and update `mariadb_binlog_progress.employee_row_streams`.
+
+Load batches in order with `09-load-row-binlog.sh`. It checks update and delete before-images, applies the complete batch as one target transaction, and commits its HeatWave checkpoint in that same transaction. Retrying the most recently applied batch verifies its digest and returns without reapplying it. If a row differs or a batch fails, inspect and reconcile the target before retrying the same batch. Inspect the applied position with `SELECT * FROM mariadb_binlog_progress.employee_row_streams;`.
+
+Verified with MariaDB 10.4.13 and an isolated schema on HeatWave 8.4.13. The test covered binlog rotation, multibyte and binary-safe values, a primary-key update, a delete, duplicate and out-of-order loads, and rollback on a mismatched target row.
+
+### Statement-based export and load
+
+Changing the source format to `STATEMENT` affects future events only. Use the row workflow above for matching row events already recorded in the MariaDB binlog.
 
 For a planned switch, pause application writes and let the native channel catch up before disabling it. If it is already behind, reconcile the target to a consistent source snapshot before starting the statement stream. Enable binary logging and set `binlog_format=STATEMENT` under `[mysqld]` in the chosen `etc/*.cnf`, then restart the source so every writer picks up the setting. Record the MariaDB file and position that matches the target data before resuming writes. Use a transaction boundary from `SHOW MASTER STATUS` or from the consistent snapshot used to seed the target.
 
