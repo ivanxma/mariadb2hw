@@ -2,10 +2,10 @@
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
 
 usage() {
-    printf 'Usage: %s [--native|--row] [INSTANCE] [FILE:POSITION]\n' "$0"
+    printf 'Usage: %s [--native|--row [--partition-ddl] [--stream NAME] [--tables SCHEMA.TABLE,...]] [INSTANCE] [FILE:POSITION]\n' "$0"
     printf 'Pass FILE:POSITION on the first run, then omit it to resume the saved position.\n'
     printf 'MySQL SQL export requires statement events. Use --native for MariaDB binlog replay.\n'
-    printf 'Use --row to export employees.employees row events for ./09-load-row-binlog.sh.\n'
+    printf 'For a new --row stream pass --tables and a starting position. Resume with the same stream name.\n'
 }
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     usage
@@ -16,6 +16,22 @@ if [[ ${1:-} == --native || ${1:-} == --row ]]; then
     mode=${1#--}
     shift
 fi
+stream_name=
+table_selection=
+partition_ddl=0
+while [[ $mode == row && ( ${1:-} == --stream || ${1:-} == --tables || ${1:-} == --partition-ddl ) ]]; do
+    if [[ $1 == --partition-ddl ]]; then
+        partition_ddl=1
+        shift
+        continue
+    fi
+    (( $# >= 2 )) || die "$(usage)"
+    case $1 in
+        --stream) valid_name "$2" || die 'Invalid row stream name.'; stream_name=$2 ;;
+        --tables) [[ -n $2 ]] || die 'Supply at least one schema.table.'; table_selection=$2 ;;
+    esac
+    shift 2
+done
 (( $# <= 2 )) || die "$(usage)"
 explicit_position=${2:-}
 
@@ -36,6 +52,10 @@ require_local_dir "$LOG_DIR/binlog"
 require_local_dir "$LOG_DIR/binlog/$NAME"
 output_dir="$LOG_DIR/binlog/$NAME/$mode"
 require_local_dir "$output_dir"
+if [[ -n $stream_name ]]; then
+    output_dir="$output_dir/stream-$stream_name"
+    require_local_dir "$output_dir"
+fi
 exec 9>"$output_dir/.lock"
 flock -x 9
 
@@ -61,6 +81,21 @@ IFS=$'\t' read -r enabled source_prefix <<< "$settings"
     die "Enable file-based binary logging for $NAME and restart the instance."
 prefix=${source_prefix##*/}
 source_dir=${source_prefix%/*}
+
+if [[ $mode == row ]]; then
+    if [[ -n ${latest:-} ]]; then
+        [[ -f $latest/schema.json ]] ||
+            die 'This stream contains legacy row batches. Use --stream NAME and --tables at a reconciled position.'
+        prior_schema="$latest/schema.json"
+    else
+        [[ -n $table_selection ]] || die 'For the first row export, supply --tables SCHEMA.TABLE,...'
+        prior_schema=/dev/null
+    fi
+    # Read the schema before the end coordinate so a concurrent DDL is inside
+    # the range and will cause the row decoder to stop.
+    row_schema=$(python3 "$ROOT/lib/row-schema.py" capture "$prior_schema" "$table_selection" "${client[@]}") ||
+        die 'Cannot capture the source row schema. Checkpoint unchanged.'
+fi
 
 status=$("${client[@]}" --execute 'SHOW MASTER STATUS') || die "Could not get the current binary log position."
 IFS=$'\t' read -r stop_file stop_pos _ <<< "$status"
@@ -135,16 +170,20 @@ reader=("$binlog_tool" --no-defaults --verify-binlog-checksum "--local-load=$sta
     "--start-position=$start_pos" "--stop-position=$stop_pos")
 
 if [[ $mode == row ]]; then
-    source "$ROOT/lib/employee-row-schema.sh"
-    schema_ok=$("${client[@]}" --execute "$(employee_schema_query employees)")
-    [[ $schema_ok == 1 ]] || die 'The row exporter requires the original employees.employees InnoDB schema.'
+    printf '%s\n' "$row_schema" > "$staging/schema.json"
     if [[ $start != "$stop" ]]; then
-        python3 "$ROOT/lib/employee-row-binlog.py" "$start_pos" "$stop_pos" "${files[@]}" > "$staging/dump.sql" ||
+        ROW_PARTITION_DDL=$partition_ddl python3 "$ROOT/lib/row-binlog.py" "$staging/schema.json" "$start_pos" "$stop_pos" \
+            "${files[@]}" > "$staging/dump.sql" ||
             die 'Row export failed. Checkpoint unchanged.'
+        read -r stop < "$staging/decoded-stop"
+        rm -- "$staging/decoded-stop"
     else
         : > "$staging/dump.sql"
     fi
     printf '%s\n' "$start" > "$staging/start"
+    batch_kind=row
+    [[ ! -f $staging/partition.json ]] || batch_kind=partition
+    printf '%s\n' "$batch_kind" > "$staging/batch-kind"
 elif [[ $start == "$stop" ]]; then
     : > "$staging/dump.sql"
 elif [[ $mode == mysql ]]; then
@@ -167,9 +206,16 @@ for index in "${!files[@]}"; do
         die "A binary log disappeared while dumping. Checkpoint unchanged."
     [[ $identity == "${identities[index]}" ]] ||
         die "A binary log was replaced while dumping. Checkpoint unchanged."
+    if [[ ${files[index]##*/} == "${stop%:*}" ]]; then
+        stop_identity=$identity
+        break
+    fi
 done
+[[ -n ${stop_identity:-} ]] || die 'Could not identify the checkpoint file.'
 printf '%s\n' "$stop" > "$staging/checkpoint"
-printf '%s\n' "${identities[${#identities[@]}-1]}" > "$staging/source-id"
+printf '%s\n' "$stop_identity" > "$staging/source-id"
 mv -T -- "$staging" "$output_dir/$batch"
-printf 'Dumped %s through %s to %s/%s/dump.sql\n' "$start" "$stop" "$output_dir" "$batch"
+artifact=dump.sql
+[[ ! -f $output_dir/$batch/partition.json ]] || artifact=partition.json
+printf 'Dumped %s through %s to %s/%s/%s\n' "$start" "$stop" "$output_dir" "$batch" "$artifact"
 printf 'Next checkpoint: %s\n' "$stop"

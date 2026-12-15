@@ -31,28 +31,49 @@ With `binlog_format=MIXED`, MariaDB can log statement events and row events in t
 
 ### Row mode and supported objects
 
-The row exporter is scoped to the original MariaDB 10.4 `employees.employees` InnoDB table with full row images and CRC32 binlogs. It accepts the six non-null columns in their original order.
+Each row stream selects one or more InnoDB tables from a single MariaDB 10.4 schema. Each table must have a primary key, which may be composite. The exporter captures a schema manifest and checks the row event's type and shape against it. This supplies information such as signedness and column names that MariaDB 10.4 does not put in its binlog's optional row metadata. MariaDB 10.5 introduced `binlog_row_metadata`. The current decoder requires full row images and CRC32. [MariaDB replication variables](https://mariadb.com/docs/server/ha-and-performance/standard-replication/replication-and-binary-log-system-variables#binlog_row_metadata)
 
-| Columns | Supported definition |
-| --- | --- |
-| `emp_no` | Signed `INT` primary key |
-| `birth_date`, `hire_date` | `DATE` |
-| `first_name`, `last_name` | `utf8mb4 VARCHAR(14)` and `utf8mb4 VARCHAR(16)` respectively |
-| `gender` | `ENUM('M','F')` |
+#### Supported data types
 
-The schema check rejected `BIGINT`, unsigned `INT`, `DATETIME`, `DECIMAL`, `VARBINARY`, nullable columns, and an added JSON column in testing. The exporter stops on changes to other tables, DDL, and unsupported events. Views, triggers, and routines are outside the row workflow. The loader checks update and delete before-images and commits the batch and target checkpoint together.
+| Family | Types accepted by `--row` | Requirements |
+| --- | --- | --- |
+| Integers | `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `BIGINT` | Match source and target signedness. |
+| Exact decimal | `DECIMAL` | Match precision and scale. |
+| Floating point | `FLOAT`, `DOUBLE` | Use finite values. |
+| Bit | `BIT` | Match bit width. |
+| Date and time | `DATE`, `YEAR`, `DATETIME`, `TIMESTAMP`, `TIME` | Use the packed temporal formats and matching fractional precision where applicable. The loader uses UTC for `TIMESTAMP`. Values must fit MySQL's supported ranges. |
+| Character | `CHAR`, `VARCHAR`, `TINYTEXT`, `TEXT`, `MEDIUMTEXT`, `LONGTEXT` | Match column length and character set. Fixed `CHAR` supports `utf8mb4`, `utf8mb3`, `latin1`, and `ascii`. |
+| Binary | `BINARY`, `VARBINARY`, `TINYBLOB`, `BLOB`, `MEDIUMBLOB`, `LONGBLOB` | Match the column size or blob family. |
+| Enumerated values | `ENUM`, `SET` | Match the declared values and their order. Invalid `ENUM` ordinal zero stops export. |
+
+Nullable columns are supported. Tests on HeatWave 8.4.13 exercised signed `TINYINT`, `SMALLINT`, `INT`, and `BIGINT`, unsigned `MEDIUMINT` and `BIGINT`, and representative values from the other families in the table. The test also covered fractional times, multibyte text, binary data, NULLs, and a composite primary key.
+
+Native MySQL `JSON`, spatial types, generated columns, legacy temporal encodings, and zero dates are outside this mapping. MariaDB stores `JSON` as text. A MariaDB `JSON` column can be copied to a matching text column while retaining its text representation. [MariaDB JSON storage](https://mariadb.com/docs/server/reference/data-types/string-data-types/json) · [MySQL TIME range](https://dev.mysql.com/doc/refman/8.4/en/time.html)
+
+Row changes to unselected tables are skipped. Include any cascading parent of a selected table and use equivalent foreign-key behavior on both sides. Views, routines, statement events, and target triggers are outside the row workflow. Schema changes and unsupported events stop export without publishing a batch. The loader compares target columns and keys with the manifest, checks update and delete before-images, and commits row batches and their target checkpoints together.
 
 ### Partition maintenance
 
 | Operation | Validation result |
 | --- | --- |
 | `INSERT`, `UPDATE`, `DELETE` on a pre-created `RANGE(emp_no)` table | Replayed into HeatWave 8.4.13 using the sample column layout and matching partition definitions. The test included a primary-key update that moved a row between partitions. |
-| `CREATE TABLE ... PARTITION BY RANGE` | Rejected by `--row` as DDL. Executed separately on HeatWave 8.4.13. |
-| `ADD PARTITION`, `REORGANIZE PARTITION`, `DROP PARTITION`, `TRUNCATE PARTITION` | Rejected by `--row` with its checkpoint unchanged. The commands executed separately on HeatWave 8.4.13. The default exporter exported the DDL-only range, which replayed on scratch MySQL 8.0.46. |
+| `CREATE TABLE ... PARTITION BY RANGE` | Create the table separately before starting the row stream. |
+| `ADD PARTITION`, `REORGANIZE PARTITION` | Supported with `--partition-ddl` on existing single-column `RANGE` tables. Bounds must be integers or `MAXVALUE`. Reorganization requires contiguous partitions and the same upper boundary. |
+| `DROP PARTITION`, `TRUNCATE PARTITION` | Supported on the same layouts. The loader requires `--allow-partition-data-loss` and verifies total and affected-partition row counts. |
 
-MariaDB logs partition DDL as statements even with `binlog_format=ROW`. `DROP PARTITION` and `TRUNCATE PARTITION` removed rows through DDL in the test, so the binlog contained no individual delete events for the row loader. Applying that DDL separately does not move the row checkpoint. Use the relay for ongoing replication across partition maintenance, or reconcile the target and start a fresh row stream from a verified boundary. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
+MariaDB logs partition DDL as statements even with `binlog_format=ROW`. The opt-in exporter publishes each supported ALTER separately from the surrounding row changes. The loader runs that ALTER and advances the checkpoint only after verifying the resulting definitions and counts. `DROP PARTITION` and `TRUNCATE PARTITION` remove rows through DDL. The binlog contains no individual delete events for those rows. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats) · [MySQL RANGE partition management](https://dev.mysql.com/doc/refman/8.4/en/partitioning-management-range-list.html)
 
 The partition test used an isolated table without foreign keys. In the live sample, `dept_emp`, `dept_manager`, `salaries`, and `titles` reference `employees`. MySQL 8.4 prevents partitioning InnoDB tables referenced by foreign keys. [MySQL partitioning restrictions](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations.html)
+
+#### Partition checkpoints and recovery
+
+MySQL `ALTER TABLE` implicitly commits, so the DDL and checkpoint use separate commits. The loader records a pending operation before the ALTER and records completion after verification. [MySQL atomic DDL](https://dev.mysql.com/doc/refman/8.4/en/atomic-ddl.html) · [MySQL implicit commits](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html)
+
+1. Apply all preceding row batches. Confirm that the source and target started with the same partition layout and data. Review `partition.json` before applying each partition batch.
+2. The loader stores the expected before and after layouts and row counts in `mariadb_binlog_progress.partition_pending`. It runs the ALTER in a session holding a stream lock, verifies the after state, then updates `mariadb_binlog_progress.row_streams` and clears the pending record.
+3. After a disconnect, retry the same batch with the same flags. The loader either runs the ALTER from the recorded before state or records completion from the after state. If neither state matches, reconcile the target before retrying. A published export checkpoint tracks captured binlog events. The database checkpoint tracks what HeatWave applied.
+
+Keep other applications from writing to or altering the target table while a partition batch is pending. Counts verify the number of removals, and the matching baseline establishes which rows should disappear. Exact count queries can scan large tables. Partition definitions using expressions, `RANGE COLUMNS`, `LIST`, `HASH`, subpartitions, or table-specific partition options fall outside this mode. The exporter stops on `PARTITION BY`, `EXCHANGE PARTITION`, and unrelated DDL. The complete sequence and recovery after a committed `TRUNCATE PARTITION` were tested on MariaDB 10.4.13 and HeatWave 8.4.13.
 
 ### Statement and native modes
 

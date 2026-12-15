@@ -18,7 +18,8 @@ sudo dnf install -y curl python3 tar gzip util-linux gnutls libaio libxcrypt-com
 | `./05-stop-mariadb.sh [name]` | Gracefully stops the selected instance. Omit the name for a numbered instance menu. |
 | `./06-install-sample-db.sh [name] [sample]` | Optionally downloads and imports a sample while the instance is running. Omit the sample for a numbered menu or use `--list` to see the supported names. |
 | `./07-create-myroot.sh [name]` | Creates the password-authenticated administrator `'myroot'@'%'` on a running instance. It prompts for a password and uses the instance owner's Unix socket login. |
-| `./08-dump-binlog.sh [name] [FILE:POSITION]` | Exports changes from a running MariaDB instance and saves the next binary log file and position. The default output is statement SQL for MySQL. Use `--native` before the instance name for MariaDB's native format. |
+| `./08-dump-binlog.sh [name] [FILE:POSITION]` | Exports changes from a running MariaDB instance and saves the next file and position. Use `--row --tables SCHEMA.TABLE,...` for selected tables or `--native` for MariaDB's native format. |
+| `./09-load-row-binlog.sh` | Applies a row batch to MySQL or HeatWave and commits its target checkpoint with the changes. |
 
 Run the scripts in this order for a new MariaDB 10.4.13 instance. When prompted by the configuration script, name the instance `demo` and select the installed 10.4.13 version.
 
@@ -191,33 +192,62 @@ A new insert on MariaDB after the cutover confirmed both hops. Employee `199997`
 
 ## Incremental binlog SQL for MySQL
 
-Both export modes load directly into MySQL or HeatWave using the client installed under `mysql80/repo/`. The MySQL relay server can be offline. Use `--row` for the `employees.employees` row workflow below. The default mode reads statement-based events. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
+Both export modes load directly into MySQL or HeatWave using the client installed under `mysql80/repo/`. The MySQL relay server can be offline. Use `--row` for selected InnoDB tables. The default mode reads statement-based events. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
 
 See [export limitations](docs/limitations.md#incremental-binlog-export-and-load) for `MIXED` logs, supported column types, and partition DDL.
 
-### Row-based export and load for `employees.employees`
+### Row-based export and load
 
-Keep the MariaDB 10.4 source configured with `binlog_format=ROW`, `binlog_row_image=FULL`, and `binlog_checksum=CRC32`. The row mode decodes the repository's original `employees.employees` table, including its signed integer primary key, dates, `utf8mb4` names, and `gender` enum. It supports committed inserts, updates, and deletes on that table and follows retained binlog rotations. It stops before publishing a batch containing DDL, statement events, changes to another table, or unsupported row metadata. Use the statement workflow or native replication when you need to copy a wider workload.
+Keep the MariaDB 10.4 source configured with `binlog_format=ROW`, `binlog_row_image=FULL`, and `binlog_checksum=CRC32`. Choose one or more InnoDB tables from the same schema, each with a primary key. The exporter records their column definitions and decodes committed inserts, updates, and deletes from those tables. It follows retained binlog rotations and skips row changes to unselected tables. DDL stops the export by default. The `--partition-ddl` option handles the supported `RANGE` operations below.
 
-Start from a transaction boundary where the target already matches MariaDB. For a planned cutover, pause writes, confirm the managed channel has caught up, disable it, and record `SHOW MASTER STATUS` on MariaDB before resuming writes. If the relay is already offline, use the MariaDB position that corresponds to the verified target data or reconcile from a consistent snapshot. Keep the source and target foreign-key behavior aligned and avoid concurrent schema changes or writes to the target table during replay. The target table must use the sample's InnoDB definition and have no triggers.
+Start from a transaction boundary where the target already matches MariaDB. For a planned cutover, pause writes, confirm the managed channel has caught up, disable it, and record `SHOW MASTER STATUS` on MariaDB before resuming writes. If the relay is already offline, use the MariaDB position that corresponds to the verified target data or reconcile from a consistent snapshot. The target needs matching column definitions and primary keys, compatible collations and constraints, and no triggers on the selected tables. Avoid concurrent writes and schema changes on the target.
 
 ```bash
 # Replace FILE:POSITION with the reconciled MariaDB coordinate.
-./08-dump-binlog.sh --row my10_4_13 FILE:POSITION
-./09-load-row-binlog.sh my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
+./08-dump-binlog.sh --row --stream staff --tables employees.employees,employees.salaries \
+  my10_4_13 FILE:POSITION
+./09-load-row-binlog.sh --stream staff my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
 
 # Export from the saved row checkpoint, then load the next published batch.
-./08-dump-binlog.sh --row my10_4_13
-./09-load-row-binlog.sh my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
+./08-dump-binlog.sh --row --stream staff my10_4_13
+./09-load-row-binlog.sh --stream staff my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
 ```
 
-`--row` publishes under `logs/binlog/<instance>/row/`, with its own export checkpoint. The loader prompts for the target password and requires TLS. It uses `employees` as the target schema by default. Pass a final schema argument to load into another schema with the same table definition. Use an account that can inspect the table and its triggers, apply row DML, and create and update `mariadb_binlog_progress.employee_row_streams`.
+The named stream publishes under `logs/binlog/<instance>/row/stream-<name>/`. Each batch includes `schema.json`, and later exports reuse the saved table selection. The loader prompts for the target password, requires TLS, and defaults to the source schema name. Pass a final schema argument to load into another schema with matching tables. The target account needs privileges to inspect the selected tables and triggers, apply row DML, and create and update `mariadb_binlog_progress.row_streams`.
 
-Load batches in order with `09-load-row-binlog.sh`. It checks update and delete before-images, applies the complete batch as one target transaction, and commits its HeatWave checkpoint in that same transaction. Retrying the most recently applied batch verifies its digest and returns without reapplying it. If a row differs or a batch fails, inspect and reconcile the target before retrying the same batch. Inspect the applied position with `SELECT * FROM mariadb_binlog_progress.employee_row_streams;`.
+Load batches in order with `09-load-row-binlog.sh`. It checks update and delete before-images, applies the complete batch as one target transaction, and commits its HeatWave checkpoint in that same transaction. Retrying the most recently applied batch verifies its digest and returns without reapplying it. If a row differs or a batch fails, reconcile the target before retrying the same batch. Inspect the applied position with `SELECT * FROM mariadb_binlog_progress.row_streams;`.
 
-Verified with MariaDB 10.4.13 and an isolated schema on HeatWave 8.4.13. The test covered binlog rotation, multibyte and binary-safe values, a primary-key update, a delete, duplicate and out-of-order loads, and rollback on a mismatched target row.
+Legacy employee-only row batches lack schema manifests. To migrate, choose a new `--stream` and re-export from the last MariaDB position reconciled with HeatWave, or start from a fresh consistent snapshot if that position is unavailable. The old checkpoint table and batches are useful for identifying the last applied position.
 
-See [supported data types](docs/limitations.md#row-mode-and-supported-objects) and [tested partition operations](docs/limitations.md#partition-maintenance) for MariaDB 10.4.13 as the source.
+Verified with MariaDB 10.4.13 and an isolated schema on HeatWave 8.4.13. Testing covered two selected tables, a composite primary key, skipped row changes to an unselected table, binlog rotation, NULLs, and rollback and retries.
+
+See [supported data types](docs/limitations.md#supported-data-types) and [tested partition operations](docs/limitations.md#partition-maintenance) for MariaDB 10.4.13 as the source.
+
+#### Partition maintenance in a row stream
+
+Start with an existing InnoDB table and matching single-column `RANGE` layouts on MariaDB and HeatWave. Use `--partition-ddl` on each export to split `ADD`, `REORGANIZE`, `DROP`, and `TRUNCATE PARTITION` into separate `partition.json` batches. Apply each batch in order. The destructive flag is required for `DROP` and `TRUNCATE PARTITION`.
+
+```bash
+./08-dump-binlog.sh --row --partition-ddl --stream app --tables app.logbook \
+  my10_4_13 FILE:POSITION
+./08-dump-binlog.sh --row --partition-ddl --stream app my10_4_13
+
+# Apply the first row batch before its following partition batch.
+./09-load-row-binlog.sh --stream app \
+  my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
+
+# This example assumes the exporter published batch 2 as partition DDL.
+./09-load-row-binlog.sh --stream app --partition-ddl \
+  my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
+
+# After applying batches 3 and 4, use this for a reviewed DROP or TRUNCATE in batch 5.
+./09-load-row-binlog.sh --stream app --partition-ddl --allow-partition-data-loss \
+  my10_4_13 batch-000000005 8.0.46 10.21.149.28 3306 admin
+```
+
+Use the batch numbers and artifact names printed by the exporter. A partition batch has `batch-kind` set to `partition`, an empty `dump.sql`, and the reviewed operation in `partition.json`. Apply it through `09-load-row-binlog.sh` using an account that can run the selected `ALTER TABLE` and write the checkpoint and pending-operation tables. [Partition scope and recovery](docs/limitations.md#partition-maintenance)
+
+The exporter can publish later batches while HeatWave is still waiting for a partition change. Use `mariadb_binlog_progress.row_streams` to check the last applied batch and `mariadb_binlog_progress.partition_pending` to inspect an incomplete partition batch. If the loader disconnects, retry the same batch so it can distinguish a completed ALTER from one that still needs to run. Keep other writes and DDL off the target table during this process.
 
 ### Statement-based export and load
 
