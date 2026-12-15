@@ -80,3 +80,9 @@ Keep other applications from writing to or altering the target table while a par
 The default statement exporter requires compatible SQL, schemas, and collations. It rejects row events and events requiring `LOAD DATA` side files. Workloads that depend on temporary tables or session state across batches are outside the tested workflow. Its checkpoint tracks exports. If a load fails, earlier transactions in the batch may already have committed, so reconcile the target before retrying.
 
 `--native` preserves the MariaDB replay format for a MariaDB target. The native row replay tested against MySQL 8.0.46 failed. Use the row-to-SQL workflow for supported row changes going directly into HeatWave.
+
+## Full dump with MySQL Shell
+
+MySQL Shell 26.10.0.1 successfully dumped application schemas from MariaDB 10.4.13 in testing. Shell classifies that MariaDB version as a MySQL 5.6-family source, so it skips some MySQL upgrade checks. The load script enables `ignoreVersion` only for dumps identified as MariaDB. Use the HeatWave compatibility check and a dry-run load, then validate the schema and data on the target. MariaDB-specific engines, collations, and SQL constructs can still require changes. [MySQL Shell dump requirements](https://dev.mysql.com/doc/mysql-shell/26.10/en/mysql-shell-utilities-dump-instance-schema.html) · [MySQL Shell load options](https://docs.oracle.com/cd/E17952_01/mysql-shell-8.4-en/mysql-shell-utilities-load-dump.html)
+
+The verified HeatWave load included rows, a view, a routine, a trigger, a disabled event, and one explicitly selected application account created locked. MySQL Shell cannot export MariaDB accounts through its native `users` option. The separate account manifest handles only selected application accounts and supported schema and table grants. Password hashes, global privileges, and roles need a separate migration plan. [Full dump commands](../README.md#full-mariadb-dump-and-load-with-mysql-shell)

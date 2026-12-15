@@ -1,6 +1,6 @@
 # Repository-local MariaDB on Oracle Linux 9
 
-For MySQL Community 8.0, see the separate [MySQL 8.0 setup](mysql80/README.md).
+See [prerequisites and requirements](docs/requirements.md) for installation, HeatWave replication, and incremental loads. For MySQL Community 8.0, see the separate [MySQL 8.0 setup](mysql80/README.md).
 
 These scripts use the MariaDB Community Server Linux **x86_64** binary tarballs. Install the prerequisites once on Oracle Linux 9, then run the numbered scripts as the same regular Linux account.
 
@@ -20,6 +20,9 @@ sudo dnf install -y curl python3 tar gzip util-linux gnutls libaio libxcrypt-com
 | `./07-create-myroot.sh [name]` | Creates the password-authenticated administrator `'myroot'@'%'` on a running instance. It prompts for a password and uses the instance owner's Unix socket login. |
 | `./08-dump-binlog.sh [name] [FILE:POSITION]` | Exports changes from a running MariaDB instance and saves the next file and position. Use `--row --tables SCHEMA.TABLE,...` for selected tables or `--native` for MariaDB's native format. |
 | `./09-load-row-binlog.sh` | Applies a row batch to MySQL or HeatWave and commits its target checkpoint with the changes. |
+| `./10-install-mysqlsh.sh` | Installs the latest MySQL Shell Linux x86_64 archive under `repo/`. |
+| `./11-dump-mariadb-mysqlsh.sh` | Creates a full MySQL Shell dump of a running MariaDB instance. |
+| `./12-load-mysqlsh-dump.sh` | Loads a completed MySQL Shell dump into HeatWave or MySQL. |
 
 Run the scripts in this order for a new MariaDB 10.4.13 instance. When prompted by the configuration script, name the instance `demo` and select the installed 10.4.13 version.
 
@@ -276,4 +279,31 @@ The SQL replay workflow requires compatible statements, schemas, and collations.
 
 The revised export was verified from MariaDB 10.4.13 into a scratch MySQL 8.0.46 instance and an isolated schema on HeatWave 8.4.13. Two batches reproduced inserts, an update, and a delete across a binlog rotation. A repeat export with no new events left the checkpoint unchanged. A separate row-event test rejected the batch and preserved the prior checkpoint.
 
-[MariaDB binary tarball installation](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/binary-packages/installing-mariadb-binary-tarballs)
+## Full MariaDB dump and load with MySQL Shell
+
+Install MySQL Shell on the MariaDB host for the export and on a host that can reach the target for the load. The installer selects the latest Linux x86_64 generic archive published in Oracle's catalog, verifies its published checksum, and installs it under `repo/mysql-shell-<version>/`. Use `--list` to show the available latest release. The dump and load scripts use the newest installed copy by default. Use `--mysqlsh-version VERSION` to select another installed package. [Oracle MySQL Shell downloads](https://dev.mysql.com/downloads/shell/?os=2)
+
+```bash
+./10-install-mysqlsh.sh
+./11-dump-mariadb-mysqlsh.sh my10_4_13 baseline --heatwave --strip-definers \
+  --target-version 8.4.13
+
+./12-load-mysqlsh-dump.sh logs/full/my10_4_13/baseline 10.21.149.28 3306 admin \
+  --heatwave --dry-run
+./12-load-mysqlsh-dump.sh logs/full/my10_4_13/baseline 10.21.149.28 3306 admin \
+  --heatwave
+```
+
+The dump uses the selected MariaDB instance's local socket and the Linux account's MariaDB login. A full dump includes application schemas and views and excludes system schemas. Repeat `--include-schema NAME` to select individual application schemas. Events, triggers, and routines are included by default. Use `--skip-events`, `--skip-triggers`, or `--skip-routines` to exclude them. Review event schedules and status before loading events on a target with the event scheduler enabled. Pause schema changes while dumping and quiesce writes to any nontransactional tables if a consistent snapshot is required. Keep the completed directory intact, including `@.json`, `@.done.json`, and the table and object files. [MySQL Shell dump utility](https://dev.mysql.com/doc/mysql-shell/26.10/en/mysql-shell-utilities-dump-instance-schema.html)
+
+`--heatwave` enables MySQL Shell's compatibility checks. `--strip-definers` removes explicit definers and changes views and routines to `SQL SECURITY INVOKER`. Check that callers have the privileges they need under the new security mode. Use `--compatibility NAME` to pass other MySQL Shell compatibility options, such as `strip_restricted_grants` or `create_invisible_pks`. The exporter removes MariaDB's legacy `NO_AUTO_CREATE_USER` from the stored-object SQL mode prologue so MySQL 8 can load the tested objects. [Oracle HeatWave export compatibility](https://docs.oracle.com/en-us/iaas/mysql-database/doc/exporting-mysql-instance.html)
+
+For a regular MySQL target, omit `--heatwave` and set `--target-version` on the dump to the target's version. The load prompts for the target password and requires TLS. Use `--ssl-ca FILE` to also verify the server certificate and hostname, or `--passwords-from-stdin` with a secret provider. The target must allow `local_infile` for MySQL Shell's data load. Use a destination without conflicting objects. For a retry, use the same dump and keep its load progress file. Use `--progress-file FILE` to choose a separate progress file when loading into another target. [MySQL Shell dump loading utility](https://docs.oracle.com/cd/E17952_01/mysql-shell-8.4-en/mysql-shell-utilities-load-dump.html)
+
+### Application accounts
+
+MySQL Shell rejects `users:true` against MariaDB. To include accounts, repeat `--include-user USER@HOST` during dump and pass `--users` during load. The dump saves selected application accounts and supported schema and table grants in `mariadb-accounts.json`. The loader checks for account name collisions, loads the schemas, then creates the accounts **locked** with new random credentials. Set each password and unlock the account on the target when ready. System accounts, source password hashes, roles, global privileges, and unsupported grant types are outside this migration path. If account creation or a grant fails partway through, reconcile the partially created accounts before retrying that step. The existing data load progress remains available.
+
+See [full dump prerequisites](docs/requirements.md#full-dump-and-load-with-mysql-shell) and [compatibility limits](docs/limitations.md#full-dump-with-mysql-shell) before migrating.
+
+[MariaDB binary tarball installation](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb-binary-tarballs)
