@@ -16,7 +16,7 @@ sudo dnf --enablerepo=ol9_developer_EPEL install -y ncurses-compat-libs
 | Script | What it does |
 | --- | --- |
 | `01-install-mysql.sh` | Lists current and archived MySQL Community 8.0 GA releases from Oracle. Choose a version in the numbered menu, pass an exact version, or use `--list` to print the versions. Downloads the selected Linux x86_64 tarball and checks Oracle's published MD5 before extracting. Prefers a minimal tarball when available. |
-| `02-configure-mysql.sh` | Prompts for a config name, installed version, data directory, TCP port, bind IPv4 address, and binary logging. Writes `etc/<name>.cnf`; defaults to TCP port `3307` and bind address `0.0.0.0`. Enter `127.0.0.1` for local TCP only. |
+| `02-configure-mysql.sh` | Prompts for a config name, installed version, data directory, TCP port, bind IPv4 address, and binary logging. Writes `etc/<name>.cnf`; defaults to TCP port `3307` and listens on all IPv4 interfaces. Enter the IPv4 loopback address for local TCP only. |
 | `03-init-mysql.sh` | Initializes database files using the selected config's `basedir` and `datadir`. MySQL writes the temporary local root password to the private initialization log printed by the script. |
 | `04-start-mysql.sh` | Starts the selected config in the background. Requires an initialized data directory. |
 | `05-stop-mysql.sh` | Gracefully stops the selected instance. |
@@ -47,10 +47,10 @@ ALTER USER 'root'@'localhost' IDENTIFIED BY 'replace-with-a-strong-password';
 ./05-stop-mysql.sh etc/demo.cnf
 ```
 
-For remote access, use the server's actual IP address and configured port. Restrict inbound access to trusted client networks when binding to all interfaces.
+For remote access, set `MYSQL_HOST` to the server's hostname and use its configured port. Restrict inbound access to trusted client networks when binding to all interfaces.
 
 ```bash
-/path/to/mysql --no-defaults --protocol=tcp -h 10.0.0.10 -P 3307 -u myroot -p --ssl-mode=REQUIRED
+/path/to/mysql --no-defaults --protocol=tcp -h "$MYSQL_HOST" -P 3307 -u myroot -p --ssl-mode=REQUIRED
 ```
 
 A MySQL data directory belongs to its own instance and version. Use a fresh data directory when testing a different version independently. The X Plugin is disabled in generated configs so instances use only the configured classic TCP port.

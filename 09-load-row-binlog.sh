@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
+source "$ROOT/lib/mariadb-tcp.sh"
 
 usage() {
-    printf 'Usage: %s [--stream NAME] [--partition-ddl] [--allow-partition-data-loss] INSTANCE BATCH MYSQL_VERSION HOST PORT USER [TARGET_SCHEMA]\n' "$0"
-    printf 'Example: %s --stream app my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin\n' "$0"
+    printf 'Usage: %s [--stream NAME] [--partition-ddl] [--allow-partition-data-loss] IP:PORT|INSTANCE BATCH MYSQL_VERSION HOST PORT USER [TARGET_SCHEMA]\n' "$0"
+    printf 'The first endpoint identifies the export directory. Only the target is contacted.\n'
 }
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
     usage
@@ -23,8 +24,14 @@ while [[ ${1:-} == --* ]]; do
 done
 (( $# == 6 || $# == 7 )) || die "$(usage)"
 require_linux
-instance=$1 batch=$2 version=$3 host=$4 port=$5 user=$6
-valid_name "$instance" || die 'Invalid source instance name.'
+if [[ $1 == *:* ]]; then
+    parse_source_endpoint "$1"
+    instance=$SOURCE_KEY
+else
+    valid_name "$1" || die 'Invalid source instance name.'
+    instance=$1
+fi
+batch=$2 version=$3 host=$4 port=$5 user=$6
 [[ $batch =~ ^batch-[0-9]{9}$ ]] || die 'Use a batch name such as batch-000000001.'
 sequence=$((10#${batch#batch-}))
 (( sequence > 0 )) || die 'Batch numbering starts at 1.'

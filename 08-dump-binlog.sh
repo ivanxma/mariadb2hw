@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
+source "$ROOT/lib/mariadb-tcp.sh"
 
 usage() {
-    printf 'Usage: %s [--native|--row [--partition-ddl] [--stream NAME] [--tables SCHEMA.TABLE,...]] [INSTANCE] [FILE:POSITION]\n' "$0"
+    printf 'Usage: %s [--native|--row] [OPTIONS] [IP:PORT|INSTANCE] [FILE:POSITION]\n' "$0"
+    printf 'For TCP, use --source-user USER and optionally --source-version VERSION or --source-ssl-ca FILE.\n'
     printf 'Pass FILE:POSITION on the first run, then omit it to resume the saved position.\n'
     printf 'MySQL SQL export requires statement events. Use --native for MariaDB binlog replay.\n'
     printf 'For a new --row stream pass --tables and a starting position. Resume with the same stream name.\n'
@@ -19,31 +21,54 @@ fi
 stream_name=
 table_selection=
 partition_ddl=0
-while [[ $mode == row && ( ${1:-} == --stream || ${1:-} == --tables || ${1:-} == --partition-ddl ) ]]; do
-    if [[ $1 == --partition-ddl ]]; then
-        partition_ddl=1
-        shift
-        continue
-    fi
-    (( $# >= 2 )) || die "$(usage)"
+source_user= source_version= source_ca=
+positionals=()
+while (( $# )); do
     case $1 in
-        --stream) valid_name "$2" || die 'Invalid row stream name.'; stream_name=$2 ;;
-        --tables) [[ -n $2 ]] || die 'Supply at least one schema.table.'; table_selection=$2 ;;
+        --partition-ddl) [[ $mode == row ]] || die '--partition-ddl requires --row.'; partition_ddl=1 ;;
+        --stream|--tables|--source-user|--source-version|--source-ssl-ca)
+            (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "Missing value for $1."
+            case $1 in
+                --stream) [[ $mode == row ]] && valid_name "$2" || die 'Use a valid stream name with --row.'; stream_name=$2 ;;
+                --tables) [[ $mode == row ]] || die '--tables requires --row.'; table_selection=$2 ;;
+                --source-user) source_user=$2 ;;
+                --source-version) source_version=$2 ;;
+                --source-ssl-ca) source_ca=$2 ;;
+            esac
+            shift ;;
+        --*) die "Unknown option: $1" ;;
+        *) positionals+=("$1") ;;
     esac
-    shift 2
+    shift
 done
+set -- "${positionals[@]}"
 (( $# <= 2 )) || die "$(usage)"
 explicit_position=${2:-}
 
 require_linux
-select_instance "${1:-}"
-load_instance
-[[ -S $SOCKET ]] || die "Start $NAME with ./04-start-mariadb.sh first."
+remote=false
+if [[ ${1:-} == *:* ]]; then
+    remote=true
+    parse_source_endpoint "$1"
+    NAME=$SOURCE_KEY
+    BASEDIR=$(select_mariadb_client_runtime "$source_version")
+    [[ -n $BASEDIR ]] || die 'Install a local MariaDB client runtime with ./01-install-mariadb.sh first.'
+    read_source_password
+    mariadb_tcp_options
+    export MYSQL_PWD="$MARIADB_PASSWORD"
+    connection=(--protocol=tcp "${source_connection[@]}" "${source_tls[@]}")
+else
+    [[ -z $source_user && -z $source_version && -z $source_ca ]] || die 'TCP source options require IP:PORT.'
+    select_instance "${1:-}"
+    load_instance
+    [[ -S $SOCKET ]] || die "Start $NAME with ./04-start-mariadb.sh first."
+    connection=(--protocol=socket "--socket=$SOCKET" "--user=$(id -un)")
+fi
 sql_client=$(runtime_executable "$BASEDIR" bin/mariadb bin/mysql) ||
     die "SQL client missing from $BASEDIR/bin."
 binlog_tool=$(runtime_executable "$BASEDIR" bin/mariadb-binlog bin/mysqlbinlog) ||
     die "Binary log reader missing from $BASEDIR/bin."
-client=("$sql_client" --no-defaults --protocol=socket "--socket=$SOCKET" "--user=$(id -un)"
+client=("$sql_client" --no-defaults "${connection[@]}"
     --batch --skip-column-names --raw --connect-timeout=5 --skip-reconnect)
 
 export LC_ALL=C
@@ -117,20 +142,15 @@ start_pos=${start##*:}
 valid_log_name "$stop_file" && valid_position "$stop_pos" ||
     die "The server returned an invalid binary log position."
 
-files=()
-identities=()
+log_names=()
 end_found=false
 while IFS=$'\t' read -r file _; do
-    if (( ${#files[@]} == 0 )) && [[ $file != "$start_file" ]]; then
+    if (( ${#log_names[@]} == 0 )) && [[ $file != "$start_file" ]]; then
         [[ $file != "$stop_file" ]] || break
         continue
     fi
     valid_log_name "$file" || die "Unexpected binary log filename: $file."
-    path="$source_dir/$file"
-    [[ -f $path && -r $path ]] || die "Binary log is missing or unreadable: $path."
-    identity=$(stat -Lc '%d:%i:%W' -- "$path")
-    files+=("$path")
-    identities+=("$identity")
+    log_names+=("$file")
     if [[ $file == "$stop_file" ]]; then
         end_found=true
         break
@@ -138,6 +158,31 @@ while IFS=$'\t' read -r file _; do
 done <<< "$log_list"
 [[ $end_found == true ]] ||
     die "The starting or ending log is unavailable. Check the retained logs with SHOW BINARY LOGS."
+staging=$(mktemp -d "$output_dir/.pending.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ $remote == true ]]; then
+    source_dir="$staging/raw"
+    mkdir -- "$source_dir"
+    "$binlog_tool" --no-defaults "${connection[@]}" --verify-binlog-checksum \
+        --read-from-remote-server --raw "--result-file=$source_dir/" "${log_names[@]}" ||
+        die 'Could not fetch retained MariaDB binlogs. Checkpoint unchanged.'
+fi
+files=() identities=()
+for file in "${log_names[@]}"; do
+    path="$source_dir/$file"
+    [[ -f $path && -r $path ]] || die "Binary log is missing or unreadable: $path."
+    files+=("$path")
+    if [[ $remote == false ]]; then
+        identity=$(stat -Lc '%d:%i:%W' -- "$path")
+        identities+=("$identity")
+    fi
+done
+if [[ $remote == true ]]; then
+    identity=$(python3 "$ROOT/lib/binlog-file-id.py" "${files[0]}" "$start_pos")
+    identities+=("$identity")
+fi
 [[ -z $saved_identity || $saved_identity == "${identities[0]}" ]] ||
     die "The checkpoint's log file has been replaced. Supply a new FILE:POSITION to restart."
 start_size=$(stat -Lc '%s' -- "${files[0]}")
@@ -146,6 +191,10 @@ stop_size=$(stat -Lc '%s' -- "${files[${#files[@]}-1]}")
     die "A binary log position is beyond the readable file size."
 if [[ $start_file == "$stop_file" ]]; then
     (( start_pos <= stop_pos )) || die "The start position is ahead of the server's current position."
+fi
+if [[ $remote == true ]]; then
+    # Raw retrieval downloads complete files. Pin the last file to the SQL snapshot.
+    truncate -s "$stop_pos" -- "${files[${#files[@]}-1]}"
 fi
 stop="$stop_file:$stop_pos"
 if [[ $start == "$stop" && -z $explicit_position ]]; then
@@ -161,10 +210,6 @@ fi
 
 (( sequence <= 999999999 )) || die "The batch sequence is exhausted."
 printf -v batch 'batch-%09d' "$sequence"
-staging=$(mktemp -d "$output_dir/.pending.XXXXXXXX")
-trap 'rm -rf -- "$staging"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 mkdir -- "$staging/load"
 reader=("$binlog_tool" --no-defaults --verify-binlog-checksum "--local-load=$staging/load"
     "--start-position=$start_pos" "--stop-position=$stop_pos")
@@ -201,16 +246,22 @@ load_files=("$staging/load"/*)
     die "This range needs LOAD DATA side files. A standalone SQL dump was not published."
 rmdir -- "$staging/load"
 
-for index in "${!files[@]}"; do
-    identity=$(stat -Lc '%d:%i:%W' -- "${files[index]}") ||
-        die "A binary log disappeared while dumping. Checkpoint unchanged."
-    [[ $identity == "${identities[index]}" ]] ||
-        die "A binary log was replaced while dumping. Checkpoint unchanged."
-    if [[ ${files[index]##*/} == "${stop%:*}" ]]; then
-        stop_identity=$identity
-        break
-    fi
-done
+if [[ $remote == true ]]; then
+    valid_log_name "${stop%:*}" && valid_position "${stop##*:}" || die 'Invalid decoded binlog checkpoint.'
+    stop_identity=$(python3 "$ROOT/lib/binlog-file-id.py" "$source_dir/${stop%:*}" "${stop##*:}")
+    rm -r -- "$source_dir"
+else
+    for index in "${!files[@]}"; do
+        identity=$(stat -Lc '%d:%i:%W' -- "${files[index]}") ||
+            die "A binary log disappeared while dumping. Checkpoint unchanged."
+        [[ $identity == "${identities[index]}" ]] ||
+            die "A binary log was replaced while dumping. Checkpoint unchanged."
+        if [[ ${files[index]##*/} == "${stop%:*}" ]]; then
+            stop_identity=$identity
+            break
+        fi
+    done
+fi
 [[ -n ${stop_identity:-} ]] || die 'Could not identify the checkpoint file.'
 printf '%s\n' "$stop" > "$staging/checkpoint"
 printf '%s\n' "$stop_identity" > "$staging/source-id"

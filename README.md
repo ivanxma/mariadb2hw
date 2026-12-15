@@ -18,7 +18,7 @@ sudo dnf install -y curl python3 tar gzip util-linux gnutls libaio libxcrypt-com
 | `./05-stop-mariadb.sh [name]` | Gracefully stops the selected instance. Omit the name for a numbered instance menu. |
 | `./06-install-sample-db.sh [name] [sample]` | Optionally downloads and imports a sample while the instance is running. Omit the sample for a numbered menu or use `--list` to see the supported names. |
 | `./07-create-myroot.sh [name]` | Creates the password-authenticated administrator `'myroot'@'%'` on a running instance. It prompts for a password and uses the instance owner's Unix socket login. |
-| `./08-dump-binlog.sh [name] [FILE:POSITION]` | Exports changes from a running MariaDB instance and saves the next file and position. Use `--row --tables SCHEMA.TABLE,...` for selected tables or `--native` for MariaDB's native format. |
+| `./08-dump-binlog.sh [IP:PORT\|name] [FILE:POSITION]` | Exports changes from a running MariaDB instance and saves the next file and position. Use `--source-user` for TCP, `--row --tables SCHEMA.TABLE,...` for selected tables, or `--native` for MariaDB's native format. |
 | `./09-load-row-binlog.sh` | Applies a row batch to MySQL or HeatWave and commits its target checkpoint with the changes. |
 | `./10-install-mysqlsh.sh` | Installs the latest MySQL Shell Linux x86_64 archive under `repo/`. |
 | `./11-dump-mariadb-mysqlsh.sh` | Creates a full MySQL Shell dump of a running MariaDB instance. |
@@ -36,7 +36,7 @@ Run the scripts in this order for a new MariaDB 10.4.13 instance. When prompted 
 
 The initializer preserves initialized data and refuses a nonempty directory without MariaDB system tables. The start script passes the selected file to the server as `--defaults-file` and refuses an uninitialized data directory.
 
-New configurations default to `0.0.0.0` for TCP. Choose `127.0.0.1` for local TCP only or enter a specific server IPv4 address. Each instance uses a Unix socket in `run/` and an error log at `logs/<name>.err`. Startup diagnostics also go to `logs/<name>.startup.log`. When enabled, binlogs use the `mariadb-bin` prefix inside the instance's data directory. The startup script prints the socket connection command for the Linux account that initialized the database.
+New configurations listen on all IPv4 interfaces by default. Choose the IPv4 loopback address for local TCP only, or enter the address of a specific server interface. Each instance uses a Unix socket in `run/` and an error log at `logs/<name>.err`. Startup diagnostics also go to `logs/<name>.startup.log`. When enabled, binlogs use the `mariadb-bin` prefix inside the instance's data directory. The startup script prints the socket connection command for the Linux account that initialized the database.
 
 To run a second version, install it and create a new config with its own name, port, and data directory. An existing data directory must be compatible with the selected MariaDB version. Use a checkout path without spaces and keep it in the same location because the generated options use absolute paths.
 
@@ -46,16 +46,16 @@ The Git ignore rules cover `repo/`, `etc/`, `data/`, `logs/`, and `run/`.
 
 ## Remote administrator
 
-For an existing instance, edit `bind-address` under `[mysqld]` in its `etc/*.cnf` to `0.0.0.0` and restart it with `05-stop-mariadb.sh` and `04-start-mariadb.sh`. Keep the selected TCP port reachable only from trusted networks. The `%` host permits any client address that can reach the server. The script creates a new account and refuses to replace an existing `'myroot'@'%'` account.
+For an existing instance, edit `bind-address` under `[mysqld]` in its `etc/*.cnf` to a server interface reachable by the intended clients, then restart it with `05-stop-mariadb.sh` and `04-start-mariadb.sh`. Keep the selected TCP port reachable only from trusted networks. The `%` host permits any client address that can reach the server. The script creates a new account and refuses to replace an existing `'myroot'@'%'` account.
 
 ```bash
 ./07-create-myroot.sh etc/demo.cnf
 ```
 
-From a client, connect to the server's actual address and port. Use your client's MariaDB executable (`mysql` in older versions) and enter the password when prompted.
+Set `MARIADB_HOST` to the server's hostname and use its configured port. Use your client's MariaDB executable (`mysql` in older versions) and enter the password when prompted.
 
 ```bash
-/path/to/mysql --no-defaults --protocol=tcp -h 10.0.0.10 -P 3306 -u myroot -p
+/path/to/mysql --no-defaults --protocol=tcp -h "$MARIADB_HOST" -P 3306 -u myroot -p
 ```
 
 ## Sample databases
@@ -75,8 +75,8 @@ The verified setup uses a native MySQL replica channel between two instances on 
 
 | Role | Version | Local TCP endpoint | Configuration |
 | --- | --- | --- | --- |
-| Source | MariaDB 10.4.13 | `127.0.0.1:4316` | `etc/my10_4_13.cnf` |
-| Replica | MySQL 8.0.46 | `127.0.0.1:3307` | `mysql80/etc/my8046.cnf` |
+| Source | MariaDB 10.4.13 | `localhost:4316` | `etc/my10_4_13.cnf` |
+| Replica | MySQL 8.0.46 | `localhost:3307` | `mysql80/etc/my8046.cnf` |
 
 The replica follows the MariaDB binary log by file and position. Both instances must have different `server-id` values. Keep row logging on the MariaDB source and disable its optional SQL annotations. On MySQL, `ON_PERMISSIVE` lets the replica apply incoming anonymous transactions while continuing to assign GTIDs to its own transactions. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats) · [MySQL GTID modes](https://dev.mysql.com/doc/refman/8.0/en/replication-mode-change-online-concepts.html)
 
@@ -117,7 +117,7 @@ On MySQL port `3307`, stop an existing channel before changing its configuration
 STOP REPLICA;
 
 CHANGE REPLICATION SOURCE TO
-    SOURCE_HOST = '127.0.0.1',
+    SOURCE_HOST = 'localhost',
     SOURCE_PORT = 4316,
     SOURCE_AUTO_POSITION = 0,
     ASSIGN_GTIDS_TO_ANONYMOUS_TRANSACTIONS = OFF,
@@ -159,9 +159,9 @@ MariaDB 10.4.13 remains the write source. MySQL Community 8.0.46 on the same Com
 
 | Role | Endpoint in this deployment | Upstream |
 | --- | --- | --- |
-| MariaDB 10.4.13 write source | `127.0.0.1:4316` from the relay | Application writes |
-| MySQL 8.0.46 relay on Compute | `10.21.149.243:3307` from HeatWave | MariaDB binlog by file and position |
-| Standalone HeatWave 8.4.13 | `10.21.149.28:3306` | MySQL relay binlog by file and position |
+| MariaDB 10.4.13 write source | `localhost:4316` from the relay | Application writes |
+| MySQL 8.0.46 relay on Compute | `MYSQL_RELAY_HOST:3307` from HeatWave | MariaDB binlog by file and position |
+| Standalone HeatWave 8.4.13 | `HEATWAVE_HOST:3306` | MySQL relay binlog by file and position |
 
 The direct MariaDB 10.4.13 channel stopped with HeatWave SQL applier error `1782`. See the [direct replication blocker and observed channel status](docs/limitations.md#direct-replication-from-mariadb-10413-to-heatwave-8413).
 
@@ -197,6 +197,10 @@ A new insert on MariaDB after the cutover confirmed both hops. Employee `199997`
 
 Both export modes load directly into MySQL or HeatWave using the client installed under `mysql80/repo/`. The MySQL relay server can be offline. Use `--row` for selected InnoDB tables. The default mode reads statement-based events. [MariaDB binary log formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats)
 
+For the examples below, set `MARIADB_ENDPOINT` to the source `IP:PORT` or `HOST:PORT`, `MARIADB_USER` to the source login, and `HEATWAVE_HOST` and `HEATWAVE_USER` to the target hostname and load login. The export prompts for the MariaDB password. For automation, supply it through `MARIADB_PASSWORD`. Use `--source-ssl-ca FILE` for certificate and hostname verification. The exporter uses the newest MariaDB client runtime installed under `repo/`, or the version supplied with `--source-version`. The exporter downloads retained raw binlogs over TCP and uses the captured file and position for the batch boundary. Allow local space for those temporary files. [MariaDB remote binlog options](https://mariadb.com/docs/server/clients-and-utilities/logging-tools/mariadb-binlog/mariadb-binlog-options)
+
+A local instance name remains available for socket-based exports. TCP and socket exports have separate checkpoints. To switch an existing workflow to TCP, start from the last MariaDB position verified on the target. Reuse the same source endpoint on later exports and loads. The row loader uses that endpoint to locate the batch and only contacts the target.
+
 See [export limitations](docs/limitations.md#incremental-binlog-export-and-load) for `MIXED` logs, supported column types, and partition DDL.
 
 ### Row-based export and load
@@ -208,15 +212,17 @@ Start from a transaction boundary where the target already matches MariaDB. For 
 ```bash
 # Replace FILE:POSITION with the reconciled MariaDB coordinate.
 ./08-dump-binlog.sh --row --stream staff --tables employees.employees,employees.salaries \
-  my10_4_13 FILE:POSITION
-./09-load-row-binlog.sh --stream staff my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
+  "$MARIADB_ENDPOINT" FILE:POSITION --source-user "$MARIADB_USER"
+./09-load-row-binlog.sh --stream staff "$MARIADB_ENDPOINT" batch-000000001 \
+  8.0.46 "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER"
 
 # Export from the saved row checkpoint, then load the next published batch.
-./08-dump-binlog.sh --row --stream staff my10_4_13
-./09-load-row-binlog.sh --stream staff my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
+./08-dump-binlog.sh --row --stream staff "$MARIADB_ENDPOINT" --source-user "$MARIADB_USER"
+./09-load-row-binlog.sh --stream staff "$MARIADB_ENDPOINT" batch-000000002 \
+  8.0.46 "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER"
 ```
 
-The named stream publishes under `logs/binlog/<instance>/row/stream-<name>/`. Each batch includes `schema.json`, and later exports reuse the saved table selection. The loader prompts for the target password, requires TLS, and defaults to the source schema name. Pass a final schema argument to load into another schema with matching tables. The target account needs privileges to inspect the selected tables and triggers, apply row DML, and create and update `mariadb_binlog_progress.row_streams`.
+The named stream publishes under `logs/binlog/<source-key>/row/stream-<name>/`. For TCP, the scripts derive the source key from the endpoint. Each batch includes `schema.json`, and later exports reuse the saved table selection. The loader prompts for the target password, requires TLS, and defaults to the source schema name. Pass a final schema argument to load into another schema with matching tables. The target account needs privileges to inspect the selected tables and triggers, apply row DML, and create and update `mariadb_binlog_progress.row_streams`.
 
 Load batches in order with `09-load-row-binlog.sh`. It checks update and delete before-images, applies the complete batch as one target transaction, and commits its HeatWave checkpoint in that same transaction. Retrying the most recently applied batch verifies its digest and returns without reapplying it. If a row differs or a batch fails, reconcile the target before retrying the same batch. Inspect the applied position with `SELECT * FROM mariadb_binlog_progress.row_streams;`.
 
@@ -232,20 +238,20 @@ Start with an existing InnoDB table and matching single-column `RANGE` layouts o
 
 ```bash
 ./08-dump-binlog.sh --row --partition-ddl --stream app --tables app.logbook \
-  my10_4_13 FILE:POSITION
-./08-dump-binlog.sh --row --partition-ddl --stream app my10_4_13
+  "$MARIADB_ENDPOINT" FILE:POSITION --source-user "$MARIADB_USER"
+./08-dump-binlog.sh --row --partition-ddl --stream app "$MARIADB_ENDPOINT" --source-user "$MARIADB_USER"
 
 # Apply the first row batch before its following partition batch.
 ./09-load-row-binlog.sh --stream app \
-  my10_4_13 batch-000000001 8.0.46 10.21.149.28 3306 admin
+  "$MARIADB_ENDPOINT" batch-000000001 8.0.46 "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER"
 
 # This example assumes the exporter published batch 2 as partition DDL.
 ./09-load-row-binlog.sh --stream app --partition-ddl \
-  my10_4_13 batch-000000002 8.0.46 10.21.149.28 3306 admin
+  "$MARIADB_ENDPOINT" batch-000000002 8.0.46 "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER"
 
 # After applying batches 3 and 4, use this for a reviewed DROP or TRUNCATE in batch 5.
 ./09-load-row-binlog.sh --stream app --partition-ddl --allow-partition-data-loss \
-  my10_4_13 batch-000000005 8.0.46 10.21.149.28 3306 admin
+  "$MARIADB_ENDPOINT" batch-000000005 8.0.46 "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER"
 ```
 
 Use the batch numbers and artifact names printed by the exporter. A partition batch has `batch-kind` set to `partition`, an empty `dump.sql`, and the reviewed operation in `partition.json`. Apply it through `09-load-row-binlog.sh` using an account that can run the selected `ALTER TABLE` and write the checkpoint and pending-operation tables. [Partition scope and recovery](docs/limitations.md#partition-maintenance)
@@ -259,18 +265,18 @@ Changing the source format to `STATEMENT` affects future events only. Use the ro
 For a planned switch, pause application writes and let the native channel catch up before disabling it. If it is already behind, reconcile the target to a consistent source snapshot before starting the statement stream. Enable binary logging and set `binlog_format=STATEMENT` under `[mysqld]` in the chosen `etc/*.cnf`, then restart the source so every writer picks up the setting. Record the MariaDB file and position that matches the target data before resuming writes. Use a transaction boundary from `SHOW MASTER STATUS` or from the consistent snapshot used to seed the target.
 
 ```bash
-./08-dump-binlog.sh etc/demo.cnf mariadb-bin.000001:4
-./08-dump-binlog.sh etc/demo.cnf
+./08-dump-binlog.sh "$MARIADB_ENDPOINT" FILE:POSITION --source-user "$MARIADB_USER"
+./08-dump-binlog.sh "$MARIADB_ENDPOINT" --source-user "$MARIADB_USER"
 ```
 
 The first run takes a file and byte position. Subsequent runs start from the saved position and follow rotations across retained files. Each completed batch has `dump.sql` and a `checkpoint` containing the next `FILE:POSITION`, both published together under `logs/binlog/<name>/mysql/batch-*/`. A failed dump leaves the previous checkpoint in place. A run with no new events creates no batch.
 
-Apply completed batches in number order using an account with the privileges required by the SQL in the dump. This example connects directly to the HeatWave endpoint over TLS using the MySQL client installed by `mysql80/`.
+Apply completed batches in number order using an account with the privileges required by the SQL in the dump. Set `BINLOG_DUMP` to the `dump.sql` path printed by the exporter. This example connects directly to the HeatWave endpoint over TLS using the MySQL client installed by `mysql80/`.
 
 ```bash
 ./mysql80/repo/mysql-8.0.46/bin/mysql --no-defaults --binary-mode --skip-reconnect \
-  --protocol=tcp -h 10.21.149.28 -P 3306 -u admin -p --ssl-mode=REQUIRED \
-  < logs/binlog/demo/mysql/batch-000000001/dump.sql
+  --protocol=tcp -h "$HEATWAVE_HOST" -P 3306 -u "$HEATWAVE_USER" -p --ssl-mode=REQUIRED \
+  < "$BINLOG_DUMP"
 ```
 
 Record the last successfully imported batch separately from the export checkpoint. If the client fails or disconnects, reconcile the target against that batch before retrying. Earlier transactions in the same batch may already have committed. Before resuming native replication later, reconcile the relay and HeatWave and set the channel to the relay position that matches HeatWave's data to avoid applying the same changes twice.
@@ -281,20 +287,22 @@ The revised export was verified from MariaDB 10.4.13 into a scratch MySQL 8.0.46
 
 ## Full MariaDB dump and load with MySQL Shell
 
-Install MySQL Shell on the MariaDB host for the export and on a host that can reach the target for the load. The installer selects the latest Linux x86_64 generic archive published in Oracle's catalog, verifies its published checksum, and installs it under `repo/mysql-shell-<version>/`. Use `--list` to show the available latest release. The dump and load scripts use the newest installed copy by default. Use `--mysqlsh-version VERSION` to select another installed package. [Oracle MySQL Shell downloads](https://dev.mysql.com/downloads/shell/?os=2)
+Install MySQL Shell on a host that can reach MariaDB for the export and on a host that can reach the target for the load. The installer selects the latest Linux x86_64 generic archive published in Oracle's catalog, verifies its published checksum, and installs it under `repo/mysql-shell-<version>/`. Use `--list` to show the available latest release. The dump and load scripts use the newest installed copy by default. Use `--mysqlsh-version VERSION` to select another installed package. [Oracle MySQL Shell downloads](https://dev.mysql.com/downloads/shell/?os=2)
 
 ```bash
 ./10-install-mysqlsh.sh
-./11-dump-mariadb-mysqlsh.sh my10_4_13 baseline --heatwave --strip-definers \
+./11-dump-mariadb-mysqlsh.sh "$MARIADB_ENDPOINT" baseline --source-user "$MARIADB_USER" \
+  --heatwave --strip-definers \
   --target-version 8.4.13
 
-./12-load-mysqlsh-dump.sh logs/full/my10_4_13/baseline 10.21.149.28 3306 admin \
+# Set FULL_DUMP to the completed directory printed by the export command.
+./12-load-mysqlsh-dump.sh "$FULL_DUMP" "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER" \
   --heatwave --dry-run
-./12-load-mysqlsh-dump.sh logs/full/my10_4_13/baseline 10.21.149.28 3306 admin \
+./12-load-mysqlsh-dump.sh "$FULL_DUMP" "$HEATWAVE_HOST" 3306 "$HEATWAVE_USER" \
   --heatwave
 ```
 
-The dump uses the selected MariaDB instance's local socket and the Linux account's MariaDB login. A full dump includes application schemas and views and excludes system schemas. Repeat `--include-schema NAME` to select individual application schemas. Events, triggers, and routines are included by default. Use `--skip-events`, `--skip-triggers`, or `--skip-routines` to exclude them. Review event schedules and status before loading events on a target with the event scheduler enabled. Pause schema changes while dumping and quiesce writes to any nontransactional tables if a consistent snapshot is required. Keep the completed directory intact, including `@.json`, `@.done.json`, and the table and object files. [MySQL Shell dump utility](https://dev.mysql.com/doc/mysql-shell/26.10/en/mysql-shell-utilities-dump-instance-schema.html)
+The TCP export accepts the same source password and TLS options as the incremental exporter. It requires a MariaDB client runtime only when exporting grants with `--include-user`. To dump a local instance over its Unix socket, pass the instance name instead of the endpoint and omit `--source-user`. A full dump includes application schemas and views and excludes system schemas. Repeat `--include-schema NAME` to select individual application schemas. Events, triggers, and routines are included by default. Use `--skip-events`, `--skip-triggers`, or `--skip-routines` to exclude them. Review event schedules and status before loading events on a target with the event scheduler enabled. Pause schema changes while dumping and quiesce writes to any nontransactional tables if a consistent snapshot is required. Keep the completed directory intact, including `@.json`, `@.done.json`, and the table and object files. [MySQL Shell dump utility](https://dev.mysql.com/doc/mysql-shell/26.10/en/mysql-shell-utilities-dump-instance-schema.html)
 
 `--heatwave` enables MySQL Shell's compatibility checks. `--strip-definers` removes explicit definers and changes views and routines to `SQL SECURITY INVOKER`. Check that callers have the privileges they need under the new security mode. Use `--compatibility NAME` to pass other MySQL Shell compatibility options, such as `strip_restricted_grants` or `create_invisible_pks`. The exporter removes MariaDB's legacy `NO_AUTO_CREATE_USER` from the stored-object SQL mode prologue so MySQL 8 can load the tested objects. [Oracle HeatWave export compatibility](https://docs.oracle.com/en-us/iaas/mysql-database/doc/exporting-mysql-instance.html)
 

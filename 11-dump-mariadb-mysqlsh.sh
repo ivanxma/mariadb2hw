@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/mariadb-common.sh"
 source "$ROOT/lib/mysqlsh-common.sh"
+source "$ROOT/lib/mariadb-tcp.sh"
 
 usage() {
     cat <<TEXT
-Usage: $0 INSTANCE DUMP_NAME [OPTIONS]
+Usage: $0 IP:PORT|INSTANCE DUMP_NAME [OPTIONS]
+  --source-user USER           MariaDB login for a TCP source (prompts for password)
+  --source-ssl-ca FILE          Verify the source certificate and hostname
+  --source-version VERSION     MariaDB client version for TCP account export
   --heatwave                   Run HeatWave compatibility checks
   --target-version X.Y.Z       Defaults to 8.4.13 for HeatWave, 8.0.46 otherwise
   --strip-definers             Strip definers and set views and routines to INVOKER
@@ -30,6 +34,7 @@ valid_name "$name" || die 'Invalid dump directory name.'
 heatwave=false
 target_version=
 shell_version=
+source_user= source_version= source_ca=
 threads=4
 events=true triggers=true routines=true
 compatibility=() schemas=() accounts=()
@@ -43,11 +48,14 @@ while (( $# )); do
         --skip-triggers) triggers=false ;;
         --routines) routines=true ;;
         --skip-routines) routines=false ;;
-        --target-version|--mysqlsh-version|--compatibility|--include-schema|--include-user|--threads)
+        --target-version|--mysqlsh-version|--compatibility|--include-schema|--include-user|--threads|--source-user|--source-version|--source-ssl-ca)
             (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "Missing value for $1."
             case $1 in
                 --target-version) target_version=$2 ;;
                 --mysqlsh-version) shell_version=$2 ;;
+                --source-user) source_user=$2 ;;
+                --source-version) source_version=$2 ;;
+                --source-ssl-ca) source_ca=$2 ;;
                 --compatibility) [[ $2 =~ ^[a-z_]+$ ]] || die 'Invalid compatibility option.'; compatibility+=("$2") ;;
                 --include-schema) schemas+=("$2") ;;
                 --include-user) accounts+=("$2") ;;
@@ -68,10 +76,29 @@ valid_threads "$threads" || die 'Choose a positive thread count from 1 to 999.'
 
 require_linux
 select_mysqlsh "$shell_version"
-select_instance "$instance"
-load_instance
-[[ -S $SOCKET ]] || die "Start $NAME with ./04-start-mariadb.sh first."
-source_user=$(id -un)
+remote=false
+if [[ $instance == *:* ]]; then
+    remote=true
+    parse_source_endpoint "$instance"
+    NAME=$SOURCE_KEY
+    read_source_password
+    mariadb_tcp_options
+    if (( ${#accounts[@]} )); then
+        BASEDIR=$(select_mariadb_client_runtime "$source_version")
+        [[ -n $BASEDIR ]] || die 'Install a local MariaDB client with ./01-install-mariadb.sh for account export.'
+    fi
+    shell_connection=("${source_connection[@]}" --password --passwords-from-stdin)
+    if [[ -n $source_ca ]]; then shell_connection+=(--ssl-mode=VERIFY_IDENTITY "--ssl-ca=$source_ca"); fi
+    client_connection=(--protocol=tcp "${source_connection[@]}" "${source_tls[@]}")
+else
+    [[ -z $source_user && -z $source_version && -z $source_ca ]] || die 'TCP source options require IP:PORT.'
+    select_instance "$instance"
+    load_instance
+    [[ -S $SOCKET ]] || die "Start $NAME with ./04-start-mariadb.sh first."
+    source_user=$(id -un)
+    shell_connection=("--socket=$SOCKET" "--user=$source_user" --no-password)
+    client_connection=(--protocol=socket "--socket=$SOCKET" "--user=$source_user")
+fi
 require_local_dir "$LOG_DIR"
 require_local_dir "$LOG_DIR/full"
 require_local_dir "$LOG_DIR/full/$NAME"
@@ -91,16 +118,21 @@ if [[ $routines == true ]]; then options+=(--routines); fi
 for value in "${compatibility[@]}"; do options+=(--compatibility "$value"); done
 for value in "${schemas[@]}"; do options+=(--include-schema "$value"); done
 python3 "$ROOT/lib/mysqlsh-dump.py" dump-command "$dump" "${options[@]}" > "$staging/dump.js"
-"$MYSQLSH" --no-defaults --mysql --socket="$SOCKET" --user="$source_user" --no-password \
-    --js --file "$staging/dump.js"
+shell_command=("$MYSQLSH" --no-defaults --mysql "${shell_connection[@]}" --js --file "$staging/dump.js")
+if [[ $remote == true ]]; then
+    printf '%s\n' "$MARIADB_PASSWORD" | "${shell_command[@]}"
+else
+    "${shell_command[@]}"
+fi
 [[ -f $dump/@.done.json ]] || die 'MySQL Shell did not complete the dump.'
 python3 "$ROOT/lib/mysqlsh-dump.py" normalize "$dump"
 if (( ${#accounts[@]} )); then
+    if [[ $remote == true ]]; then export MYSQL_PWD="$MARIADB_PASSWORD"; fi
     source_client=$(runtime_executable "$BASEDIR" bin/mariadb bin/mysql) ||
         die "SQL client missing from $BASEDIR/bin."
     accounts_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${accounts[@]}")
     python3 "$ROOT/lib/mysqlsh-dump.py" accounts "$dump" "$accounts_json" \
-        "$source_client" --no-defaults --protocol=socket --socket="$SOCKET" --user="$source_user" \
+        "$source_client" --no-defaults "${client_connection[@]}" \
         --batch --skip-column-names --raw --connect-timeout=5
 fi
 mv -T --no-clobber -- "$dump" "$destination"
